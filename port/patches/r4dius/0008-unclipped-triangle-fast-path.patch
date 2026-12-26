@@ -1,0 +1,16 @@
+--- a/src/platform/pc_soft_d3d9.cpp
++++ b/src/platform/pc_soft_d3d9.cpp
+@@ -235,6 +235,13 @@
+     return 0;
+ }
+ void PcSoftD3D9Device::triangle(const Vertex& a,const Vertex& b,const Vertex& c){
++    // Most visible geometry already passes both depth planes. Keep the same
++    // distance comparisons and W threshold without allocating clip polygons.
++    const auto inside=[](const Vertex& v){return v.pos[2]>=0.f&&v.pos[3]-v.pos[2]>=0.f;};
++    if(inside(a)&&inside(b)&&inside(c)){
++        if(!(a.pos[3]>1e-6f)||!(b.pos[3]>1e-6f)||!(c.pos[3]>1e-6f))return;
++        const Vertex tri[]{a,b,c};raster(tri,3);return;
++    }
+     // Clip against z >= 0 and z <= w (D3D clip volume depth range).
+     std::vector<Vertex> poly{a,b,c};
+     auto lerpv=[](const Vertex& p,const Vertex& q,float t){Vertex r;

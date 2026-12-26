@@ -3,3 +3,9 @@
 *.vpk
 *.iso
 *.zip
+/port/third_party/
+/port/build*/
+!/port/build.sh
+/vitaGL/libvitaGL.a
+/vitaGL/source/**/*.o
+__pycache__/

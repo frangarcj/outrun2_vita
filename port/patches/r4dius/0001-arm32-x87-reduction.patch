@@ -1,0 +1,47 @@
+diff --git a/src/driving/pc_x87.cpp b/src/driving/pc_x87.cpp
+index 8cc5d7f..e59ddbf 100644
+--- a/src/driving/pc_x87.cpp
++++ b/src/driving/pc_x87.cpp
+@@ -85,6 +85,7 @@ namespace {
+ constexpr std::uint64_t kPi66Hi=0x3ull;                     // pi66/2 = (kPi66Hi:kPi66Lo) * 2^-65,
+ constexpr std::uint64_t kPi66Lo=0x243F6A8885A308D3ull;      // 0x3243F6A8885A308D3 = 0xC90FDAA22168C234C/4
+ bool x87_reduce_large(double x,unsigned& quadrant,double& r_hi,double& r_lo){
++#if defined(__SIZEOF_INT128__) && !defined(OR2_FORCE_PORTABLE_WIDE)
+     using u128=unsigned __int128;
+     const u128 P=(u128(kPi66Hi)<<64)|kPi66Lo;
+     int e=0;const double m=std::frexp(std::fabs(x),&e);      // |x| = m*2^e, m in [0.5,1)
+@@ -97,6 +98,34 @@ bool x87_reduce_large(double x,unsigned& quadrant,double& r_hi,double& r_lo){
+     const double sign=r_hi;
+     const double hi=double(std::uint64_t(v>>13))*8192.0;    // v < 2^65: 52 + 13 bits, both exact
+     const double lo=double(std::uint64_t(v&0x1fffu));
++#else
++    // ARM32 has no __int128. The remainder is below the 66-bit divisor;
++    // one shift needs at most 67 bits, so two unsigned limbs are sufficient.
++    int e=0;const double m=std::frexp(std::fabs(x),&e);
++    std::uint64_t vl=std::uint64_t(std::ldexp(m,53)),vh=0;
++    int shift=e-53+65;
++    if(shift<0)return false;
++    // The initial 53-bit mantissa is less than P: quotient zero, no division.
++    unsigned q=0;
++    for(;shift>0;--shift){
++        vh=(vh<<1)|(vl>>63);vl<<=1;q=(q<<1)&3u;
++        if(vh>kPi66Hi||(vh==kPi66Hi&&vl>=kPi66Lo)){
++            const bool borrow=vl<kPi66Lo;
++            vl-=kPi66Lo;vh-=kPi66Hi+std::uint64_t(borrow);
++            q=(q+1u)&3u;
++        }
++    }
++    constexpr auto half_hi=kPi66Hi>>1;
++    constexpr auto half_lo=(kPi66Lo>>1)|((kPi66Hi&1u)<<63);
++    if(vh>half_hi||(vh==half_hi&&vl>half_lo)){
++        const auto old_lo=vl;
++        vl=kPi66Lo-vl;vh=kPi66Hi-vh-std::uint64_t(kPi66Lo<old_lo);
++        q=(q+1u)&3u;r_hi=-1.0;
++    }else r_hi=1.0;
++    const double sign=r_hi;
++    const double hi=double((vh<<51)|(vl>>13))*8192.0;
++    const double lo=double(vl&0x1fffu);
++#endif
+     r_hi=sign*std::ldexp(hi,-65);r_lo=sign*std::ldexp(lo,-65);
+     if(x<0){r_hi=-r_hi;r_lo=-r_lo;q=(4u-q)&3u;}
+     quadrant=q;return true;

@@ -1,0 +1,153 @@
+diff --git a/src/platform/pc_soft_d3d9.hpp b/src/platform/pc_soft_d3d9.hpp
+index 264663d..d0f33fb 100644
+--- a/src/platform/pc_soft_d3d9.hpp
++++ b/src/platform/pc_soft_d3d9.hpp
+@@ -12,6 +12,7 @@
+ #include "platform/pc_dds.hpp"
+ #include "platform/pc_shader_programs.hpp"
+ #include <map>
++#include <memory>
+ #include <string>
+ #include <vector>
+ namespace outrun::platform {
+@@ -65,7 +66,7 @@ public:
+     std::size_t live_objects()const;
+     std::size_t total_objects()const{return objects_.size();}
+     // per kind: created / live (host diagnostics)
+-    std::string object_kinds()const{std::uint32_t n[16]{},l[16]{};for(const auto& o:objects_){n[o.kind&15u]++;if(o.refs)l[o.kind&15u]++;}
++    std::string object_kinds()const{std::uint32_t n[16]{},l[16]{};for(const auto& o:objects_){if(!o){++n[0];continue;}n[o->kind&15u]++;if(o->refs)l[o->kind&15u]++;}
+         std::string r;for(unsigned k=0;k<16;++k)if(n[k]||released_kinds[k])r+=" k"+std::to_string(k)+"="+std::to_string(n[k])+"/"+std::to_string(l[k])+"/r"+std::to_string(released_kinds[k]);return r;}
+     std::uint32_t released_kinds[16]{};
+     std::size_t texture_bytes{};
+@@ -165,7 +166,8 @@ protected:
+     bool targets_consistent()const{return depth_.size()==std::size_t(width_)*height_&&stencil_.size()==depth_.size();}
+     std::uint32_t empty_texture(bool cube,std::uint32_t width,std::uint32_t height,std::uint32_t levels,std::uint32_t format);
+     std::uint32_t surface_of(std::uint32_t texture,std::uint32_t face,std::uint32_t level);
+-    Object* object(std::uint32_t h){return h&&h<=objects_.size()&&objects_[h-1].refs?&objects_[h-1]:nullptr;}
++    std::uint32_t store_object(Object&&);
++    Object* object(std::uint32_t h){return h&&h<=objects_.size()&&objects_[h-1]&&objects_[h-1]->refs?objects_[h-1].get():nullptr;}
+     void rebind(std::uint32_t& slot,std::uint32_t handle);
+     struct Vertex { float pos[4]; pc_shader::V4 d[2],t[8];float fog; };
+     bool shade_vertex(std::uint32_t index,std::int32_t base,Vertex&);
+@@ -180,7 +182,9 @@ protected:
+     std::vector<float> depth_;
+     std::vector<std::uint8_t> stencil_;
+     struct Viewport { float x{},y{},w{},h{},min_z{},max_z{1}; } soft_viewport_{};
+-    std::vector<Object> objects_;
++    // Monotonic handles keep only a null slot after release; live payloads
++    // have stable addresses and do not enlarge the retained handle table.
++    std::vector<std::unique_ptr<Object>> objects_;
+     const PcShaderProgram* ps_{};
+     bool pretransformed_{};     // raster(): Vertex::pos is x,y,z,rhw in pixels
+     std::vector<Vertex> up_vertices_; // DrawPrimitiveUP decode buffer (reused)
+diff --git a/src/platform/pc_soft_d3d9.cpp b/src/platform/pc_soft_d3d9.cpp
+index 8efad17..392fd48 100644
+--- a/src/platform/pc_soft_d3d9.cpp
++++ b/src/platform/pc_soft_d3d9.cpp
+@@ -5,6 +5,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <fstream>
++#include <stdexcept>
+ namespace outrun::platform {
+ using pc_shader::V4;
+ namespace {
+@@ -28,6 +29,13 @@ PcSoftD3D9Device::PcSoftD3D9Device(std::uint32_t w,std::uint32_t h):width_(w),he
+     soft_viewport_={0,0,float(w),float(h),0.f,1.f};
+     back_width_=w;back_height_=h;
+ }
++std::uint32_t PcSoftD3D9Device::store_object(Object&& value){
++    // Keep object handles distinct from the reserved back/depth/query handles.
++    if(objects_.size()>=std::size_t(BackBuffer)-1u)
++        throw std::overflow_error("software device object handles exhausted");
++    objects_.push_back(std::make_unique<Object>(std::move(value)));
++    return static_cast<std::uint32_t>(objects_.size());
++}
+ void PcSoftD3D9Device::add_ref(std::uint32_t handle){if(auto* o=object(handle))++o->refs;}
+ std::uint32_t PcSoftD3D9Device::create_occlusion_query(){
+     queries_.push_back({});return QueryBase+std::uint32_t(queries_.size()-1u);
+@@ -51,11 +59,12 @@ void PcSoftD3D9Device::release(std::uint32_t handle){
+     if(parent){const auto key=(std::uint64_t(parent)<<16)|(o->face<<8)|o->level;surfaces_.erase(key);}
+     // Never recycle handles: stale references must not acquire a new object.
+     ++released_kinds[o->kind&15u];
+-    *o=Object{};o->refs=0;
++    if(ps_==&o->program)ps_=nullptr;
++    objects_[handle-1].reset();
+     if(parent)release(parent);
+ }
+ std::size_t PcSoftD3D9Device::live_objects()const{
+-    return std::count_if(objects_.begin(),objects_.end(),[](const Object& o){return o.refs!=0;});
++    return std::count_if(objects_.begin(),objects_.end(),[](const std::unique_ptr<Object>& o){return o&&o->refs!=0;});
+ }
+ void PcSoftD3D9Device::rebind(std::uint32_t& slot,std::uint32_t handle){
+     if(slot==handle)return;add_ref(handle);const auto old=slot;slot=handle;release(old);
+@@ -130,32 +139,32 @@ void PcSoftD3D9Device::set_viewport(const std::uint32_t v[6]){
+ }
+ void PcSoftD3D9Device::set_viewport(std::uint32_t x,std::uint32_t y,std::uint32_t w,std::uint32_t h,float mn,float mx){soft_viewport_={float(x),float(y),float(w),float(h),mn,mx};}
+ std::uint32_t PcSoftD3D9Device::create_vertex_buffer(std::uint32_t n,std::uint32_t,std::uint32_t,std::uint32_t){
+-    Object o;o.kind=KBuffer;o.bytes.resize(n);objects_.push_back(std::move(o));return std::uint32_t(objects_.size());}
++    Object o;o.kind=KBuffer;o.bytes.resize(n);return store_object(std::move(o));}
+ std::uint32_t PcSoftD3D9Device::create_index_buffer(std::uint32_t n,std::uint32_t,std::uint32_t,std::uint32_t){
+-    Object o;o.kind=KBuffer;o.bytes.resize(n);objects_.push_back(std::move(o));return std::uint32_t(objects_.size());}
++    Object o;o.kind=KBuffer;o.bytes.resize(n);return store_object(std::move(o));}
+ std::uint8_t* PcSoftD3D9Device::lock(std::uint32_t h,std::uint32_t off,std::uint32_t size,std::uint32_t){
+     auto* o=object(h);if(!o||o->kind!=KBuffer||off>o->bytes.size()||size>o->bytes.size()-off)return nullptr;return o->bytes.data()+off;}
+ std::uint32_t PcSoftD3D9Device::create_vertex_declaration(const PcVertexElement* e){
+     Object o;o.kind=KDecl;for(;;++e){o.elements.push_back(*e);if(e->stream==PcDeclEndStream)break;}
+-    objects_.push_back(std::move(o));return std::uint32_t(objects_.size());}
++    return store_object(std::move(o));}
+ std::uint32_t PcSoftD3D9Device::get_declaration(std::uint32_t h,PcVertexElement* out){
+     auto* o=object(h);if(!o||o->kind!=KDecl)return 0;
+     if(out)std::copy(o->elements.begin(),o->elements.end(),out);return std::uint32_t(o->elements.size());}
+ std::uint32_t PcSoftD3D9Device::create_vertex_shader(const std::uint32_t* t){
+     Object o;o.kind=KVs;if(!pc_shader_split(t,o.program)){errors.push_back("vertex shader is not made of EXE blobs");return 0;}
+     if(std::getenv("OR2_BLOB_DEBUG")){std::fprintf(stderr,"[vs] h=%zu blobs=%zu:",objects_.size()+1,o.program.blobs.size());for(auto b:o.program.blobs)std::fprintf(stderr," %u",b);std::fprintf(stderr,"\n");}
+-    objects_.push_back(std::move(o));return std::uint32_t(objects_.size());}
++    return store_object(std::move(o));}
+ std::uint32_t PcSoftD3D9Device::create_pixel_shader(const std::uint32_t* t){
+     Object o;o.kind=KPs;if(!pc_shader_split(t,o.program)){errors.push_back("pixel shader is not made of EXE blobs");return 0;}
+     if(std::getenv("OR2_BLOB_DEBUG")){std::fprintf(stderr,"[ps] h=%zu ver=%x:",objects_.size()+1,o.program.version);for(auto b:o.program.blobs)std::fprintf(stderr," %u",b);std::fprintf(stderr,"\n");}
+-    objects_.push_back(std::move(o));return std::uint32_t(objects_.size());}
++    return store_object(std::move(o));}
+ std::uint32_t PcSoftD3D9Device::create_texture_from_file(const PcTextureFileRequest& q){
+     Object o;o.kind=KTexture;std::string error;
+     if(!pc_d3dx_texture_from_file(q,o.texture,error)){errors.push_back(error);return 0;}
+     for(const auto& f:o.texture.faces)for(const auto& l:f)texture_bytes+=l.data.size();
+     o.rgba.resize(o.texture.faces.size());
+     for(unsigned f=0;f<o.texture.faces.size();++f)for(unsigned l=0;l<o.texture.faces[f].size();++l)o.rgba[f].push_back(pc_dds_rgba(o.texture,f,l));
+-    objects_.push_back(std::move(o));return std::uint32_t(objects_.size());}
++    return store_object(std::move(o));}
+ bool PcSoftD3D9Device::shade_vertex(std::uint32_t index,std::int32_t base,Vertex& out){
+     std::array<V4,256> constants;
+     static_assert(sizeof(constants)==sizeof(vs_constants),"vertex constant layout");
+@@ -732,7 +741,7 @@ std::uint32_t PcSoftD3D9Device::empty_texture(bool cube,std::uint32_t w,std::uin
+             lw=std::max(1u,lw>>1);lh=std::max(1u,lh>>1);
+         }
+     }
+-    objects_.push_back(std::move(o));return std::uint32_t(objects_.size());
++    return store_object(std::move(o));
+ }
+ std::uint32_t PcSoftD3D9Device::create_cube_texture(std::uint32_t edge,std::uint32_t levels,std::uint32_t,std::uint32_t format,std::uint32_t){
+     return empty_texture(true,edge,edge,levels,format);}
+@@ -741,7 +750,7 @@ std::uint32_t PcSoftD3D9Device::create_texture(std::uint32_t w,std::uint32_t h,s
+ std::uint32_t PcSoftD3D9Device::create_depth_stencil_surface(std::uint32_t w,std::uint32_t h,std::uint32_t format,std::uint32_t,std::uint32_t,std::uint32_t){
+     if(!texel_bytes(format))return 0;
+     Object o;o.kind=KSurface;o.format=format;o.width=w;o.height=h;o.bytes.resize(std::size_t(w)*h*texel_bytes(format));
+-    objects_.push_back(std::move(o));return std::uint32_t(objects_.size());
++    return store_object(std::move(o));
+ }
+ std::uint32_t PcSoftD3D9Device::surface_of(std::uint32_t t,std::uint32_t face,std::uint32_t level){
+     auto* o=object(t);if(!o||o->kind!=KTexture||!o->format)return 0;
+@@ -751,7 +760,11 @@ std::uint32_t PcSoftD3D9Device::surface_of(std::uint32_t t,std::uint32_t face,st
+     Object s;s.kind=KSurface;s.parent=t;s.face=face;s.level=level;s.format=o->format;
+     s.width=o->texture.faces[face][level].width;s.height=o->texture.faces[face][level].height;
+     s.bytes.resize(std::size_t(s.width)*s.height*texel_bytes(s.format));
+-    add_ref(t);objects_.push_back(std::move(s));surfaces_[key]=std::uint32_t(objects_.size());return std::uint32_t(objects_.size());
++    const auto handle=store_object(std::move(s));
++    // Publish the cached surface before it takes a parent reference: a map
++    // allocation failure leaves only an unused monotonic handle slot.
++    try{surfaces_.emplace(key,handle);}catch(...){objects_[handle-1].reset();throw;}
++    add_ref(t);return handle;
+ }
+ std::uint32_t PcSoftD3D9Device::get_cube_map_surface(std::uint32_t c,std::uint32_t face,std::uint32_t level){
+     auto* o=object(c);if(!o||!o->texture.cube)return 0;return surface_of(c,face,level);}

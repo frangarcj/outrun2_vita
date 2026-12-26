@@ -1,0 +1,17 @@
+diff --git a/src/platform/pc_sound.cpp b/src/platform/pc_sound.cpp
+index c0abcd7..9b103d8 100644
+--- a/src/platform/pc_sound.cpp
++++ b/src/platform/pc_sound.cpp
+@@ -26,8 +26,10 @@ std::int32_t curve_pitch_42fb30(std::int32_t x,const std::uint8_t* p){
+     for(int i=0;i<7;++i){
+         const std::int32_t x0=s16(p+i*8),x1=s16(p+i*8+8);
+         if(x<=x0||x>x1)continue;
+-        const std::int32_t v0=((std::int32_t(s16(p+i*8+2))<<6)+s16(p+i*8+4))<<4;
+-        const std::int32_t v1=((std::int32_t(s16(p+i*8+10))<<6)+s16(p+i*8+12))<<4;
++        // Signed 16-bit terms keep both scales within int32_t; shifting a
++        // negative pitch endpoint instead would be undefined in C++.
++        const std::int32_t v0=(std::int32_t(s16(p+i*8+2))*64+s16(p+i*8+4))*16;
++        const std::int32_t v1=(std::int32_t(s16(p+i*8+10))*64+s16(p+i*8+12))*16;
+         return std::int32_t(std::int64_t(v1-v0)*(x-x0)/(x1-x0))+v0;
+     }
+     return 0;

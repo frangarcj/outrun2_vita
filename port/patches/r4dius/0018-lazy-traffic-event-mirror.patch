@@ -1,0 +1,118 @@
+diff --git a/src/platform/race_area.hpp b/src/platform/race_area.hpp
+--- a/src/platform/race_area.hpp
++++ b/src/platform/race_area.hpp
+@@ -38,11 +38,18 @@ public:
+     struct Region { std::uint32_t base; std::uint8_t* data; std::size_t size; bool writable; };
+     void map(std::uint32_t base,std::uint8_t* data,std::size_t size){regions_.push_back({base,data,size,true});added();}
+     void map_const(std::uint32_t base,const std::uint8_t* data,std::size_t size){regions_.push_back({base,const_cast<std::uint8_t*>(data),size,false});added();}
+-    void clear(){regions_.clear();dirty_=true;verified_=0;replay_=table_;}
++    void clear(){regions_.clear();lazy_.clear();dirty_=true;verified_=0;replay_=table_;}
++    // The region mapped last is a mirror its owner fills on demand: fill(user)
++    // runs before the first access to it (and again after each rearm_lazy()).
++    // A call that never reads the mirror does not pay for it.
++    void lazy(void(*fill)(void*),void* user){lazy_.push_back({regions_.size()-1,fill,user,true});hot_hi_=0;}
++    void rearm_lazy(){for(auto& l:lazy_)l.pending=true;hot_hi_=0;}
++    void lazy_done(){for(auto& l:lazy_)l.pending=false;}   // one fill served every mirror
+     std::size_t mark() const {return regions_.size();}
+     void release(std::size_t mark){   // drops mappings made after mark
+         if(mark>=regions_.size())return;
+         regions_.resize(mark);verified_=std::min(verified_,mark);if(mark<built_)dirty_=true;
++        while(!lazy_.empty()&&lazy_.back().region>=mark)lazy_.pop_back();
+     }
+     bool mapped(std::uint32_t a,std::size_t n) const {return find(a,n)!=nullptr;}
+     std::uint8_t* at(std::uint32_t a,std::size_t n,bool write=false) const {
+@@ -79,7 +86,16 @@ private:
+     // The piece (and its region) of the last table lookup, for at().
+     const Region* hit(const Piece& p) const {
+         const auto& r=regions_[p.region];
+-        hot_lo_=p.lo;hot_hi_=p.hi;hot_base_=r.base;hot_data_=r.data;hot_writable_=r.writable;return &r;
++        hot_lo_=p.lo;hot_hi_=p.hi;hot_base_=r.base;hot_data_=r.data;hot_writable_=r.writable;
++        if(!lazy_.empty())touch(p.region);
++        return &r;
++    }
++    struct Lazy { std::size_t region; void(*fill)(void*); void* user; bool pending; };
++    mutable std::vector<Lazy> lazy_;
++    // Fills the pending mirrors of a region about to be accessed. A fill may
++    // serve several regions of its owner: each entry still runs once.
++    void touch(std::size_t region) const {
++        for(std::size_t i=0;i<lazy_.size();++i)if(lazy_[i].region==region&&lazy_[i].pending){lazy_[i].pending=false;lazy_[i].fill(lazy_[i].user);}
+     }
+     mutable std::uint64_t hot_lo_{},hot_hi_{};   // hot_hi_ 0: none
+     mutable std::uint32_t hot_base_{};
+diff --git a/src/platform/race_area.cpp b/src/platform/race_area.cpp
+--- a/src/platform/race_area.cpp
++++ b/src/platform/race_area.cpp
+@@ -135,6 +135,7 @@ const PcRaceMemory::Region* PcRaceMemory::find(std::uint32_t a,std::size_t n) co
+ }
+ std::uint8_t* PcRaceMemory::at_lookup(std::uint32_t a,std::size_t n,bool write) const {
+     const auto* r=find(a,n);if(!r)throw PcRaceUnmapped(a,n);
++    if(!lazy_.empty())touch(std::size_t(r-regions_.data()));   // overlays do not pass through hit()
+     if(write&&!r->writable)throw std::logic_error(unmapped_text(a,n)+" (read-only)");
+     return r->data+(a-r->base);
+ }
+diff --git a/src/platform/race_traffic_runtime.hpp b/src/platform/race_traffic_runtime.hpp
+--- a/src/platform/race_traffic_runtime.hpp
++++ b/src/platform/race_traffic_runtime.hpp
+@@ -32,6 +32,9 @@ struct NativeRaceTraffic {
+     std::array<std::uint8_t,0x50> racers_80fb00{};      // 80FB00..80FB4F image (pointers rebased)
+     std::vector<std::uint8_t> events_799b30=std::vector<std::uint8_t>(410u*0x3cu);
+     std::array<std::uint8_t,0x200> flags_79fb48{};
++    // The two mirrors above are filled on the first access of a run (most
++    // runs never read the event table): the context their fill reads.
++    NativeRuntimeContext* events_context{};
+     std::vector<std::uint8_t> data_64de00;               // .data 64DE00..64E200 (rival configs / class table), written by the module
+     std::vector<std::uint8_t> wall_850ba0=std::vector<std::uint8_t>(0x900);
+     std::vector<std::uint8_t> parameters_5e3140;           // driving parameter arena (copy of the OR2DRV1 pack)
+diff --git a/src/platform/race_traffic_runtime.cpp b/src/platform/race_traffic_runtime.cpp
+--- a/src/platform/race_traffic_runtime.cpp
++++ b/src/platform/race_traffic_runtime.cpp
+@@ -121,9 +121,12 @@ void map_memory(NativeRuntimeContext& c,NativeRaceTraffic& t){
+     put32(t.seeds_6a4e2c.data(),r.seed_6a4e2c);m.map(0x6a4e2cu,t.seeds_6a4e2c.data(),t.seeds_6a4e2c.size());
+     put32(t.cell_64e190.data(),std::uint32_t(r.v64e190));put32(t.cell_64e194.data(),std::uint32_t(r.v64e194));
+     m.map(0x64e190u,t.cell_64e190.data(),4);m.map(0x64e194u,t.cell_64e194.data(),4);
+-    mirror_events(c,t);
+-    m.map(0x799b30u,t.events_799b30.data(),t.events_799b30.size());
+-    m.map(0x79fb48u,t.flags_79fb48.data(),t.flags_79fb48.size());
++    // One fill for both mirrors, on the first access to either.
++    t.events_context=&c;
++    const auto fill=[](void* user){auto& owner=*static_cast<NativeRaceTraffic*>(user);
++        owner.memory.lazy_done();mirror_events(*owner.events_context,owner);};
++    m.map(0x799b30u,t.events_799b30.data(),t.events_799b30.size());m.lazy(fill,&t);
++    m.map(0x79fb48u,t.flags_79fb48.data(),t.flags_79fb48.size());m.lazy(fill,&t);
+     put32(t.cell_799d18.data(),c.event_state.slots[8].work_token);m.map(0x799d18u,t.cell_799d18.data(),4);
+     if(const auto car=c.event_state.slots[8].work_token)m.map(car,c.event_function36.car_select.car_799d18.data(),c.event_function36.car_select.car_799d18.size());
+     put32(t.cell_79f574.data(),c.event_state.slots[385].work_token);m.map(0x79f574u,t.cell_79f574.data(),4);
+@@ -284,12 +287,12 @@ struct Run {
+         const auto pc=k.pc;const auto& a=k.args;
+         switch(pc){
+         // ---- event control ----
+-        case 0x440180u:routed(pc);driving::event_open_static_440180(c.event_state,a[0],a[1],c.event_descriptors,c.event_functions,car_services());mirror_events(c,t);return 0u;
+-        case 0x440200u:routed(pc);driving::event_close_immediate_440200(c.event_state,a[0],car_services());mirror_events(c,t);return 0u;
+-        case 0x440110u:routed(pc);driving::event_setup_440110(c.event_state,a[0],a[1],c.event_descriptors,c.event_functions);mirror_events(c,t);return 0u;
+-        case 0x4401d0u:routed(pc);driving::event_close_4401d0(c.event_state,a[0]);mirror_events(c,t);return 0u;
+-        case 0x440bb0u:routed(pc);driving::change_ctrl_func_440bb0(c.event_state,a[0],a[1]);mirror_events(c,t);return 0u;
+-        case 0x440bd0u:routed(pc);driving::change_disp_scene_440bd0(c.event_state,a[0],a[1]);mirror_events(c,t);return 0u;
++        case 0x440180u:routed(pc);driving::event_open_static_440180(c.event_state,a[0],a[1],c.event_descriptors,c.event_functions,car_services());t.memory.rearm_lazy();return 0u;
++        case 0x440200u:routed(pc);driving::event_close_immediate_440200(c.event_state,a[0],car_services());t.memory.rearm_lazy();return 0u;
++        case 0x440110u:routed(pc);driving::event_setup_440110(c.event_state,a[0],a[1],c.event_descriptors,c.event_functions);t.memory.rearm_lazy();return 0u;
++        case 0x4401d0u:routed(pc);driving::event_close_4401d0(c.event_state,a[0]);t.memory.rearm_lazy();return 0u;
++        case 0x440bb0u:routed(pc);driving::change_ctrl_func_440bb0(c.event_state,a[0],a[1]);t.memory.rearm_lazy();return 0u;
++        case 0x440bd0u:routed(pc);driving::change_disp_scene_440bd0(c.event_state,a[0],a[1]);t.memory.rearm_lazy();return 0u;
+         // ---- AREA block words (mapped) ----
+         case 0x44be00u:routed(pc);return m().u32(0x7d33acu);
+         case 0x44be10u:{routed(pc);const std::uint32_t p=m().u32(0x7d31dcu);return p?m().u32(p+4u):0xfu;}
+@@ -569,11 +572,11 @@ struct Run {
+             routed(pc);
+             const std::uint32_t base=NativeRaceTraffic::ObjectWorkBase+ev*NativeRaceTraffic::ObjectWorkSlot;
+             auto& sl=c.event_state.slots[ev];sl.work_token=base;sl.aux24=base+a[0];
+-            mirror_events(c,t);return base;}
++            t.memory.rearm_lazy();return base;}
+         case 0x440b20u:{routed(pc);   // free the current event's work (handle [7A01D0]+24)
+             const std::uint32_t ev=c.event_state.current_slot;if(ev<410u)c.event_state.slots[ev].aux24=0;
+-            mirror_events(c,t);return 0u;}
+-        case 0x440b90u:routed(pc);driving::change_ctrl_func_440bb0(c.event_state,c.event_state.current_slot,a[0]);mirror_events(c,t);return 0u;
++            t.memory.rearm_lazy();return 0u;}
++        case 0x440b90u:routed(pc);driving::change_ctrl_func_440bb0(c.event_state,c.event_state.current_slot,a[0]);t.memory.rearm_lazy();return 0u;
+         case 0x43d1d0u:{routed(pc);if(a[1]>3u)missing(pc,"course type outside 0..3");
+             const auto tables=c.start_mode.scene_owner_course_world.tables_or_empty();
+             driving::cop_coli_point(tables,a[0],a[1],matrices,{m().bytes(a[2],12),m().bytes(a[3],12),m().bytes(a[4],12),m().bytes(a[5],12)});

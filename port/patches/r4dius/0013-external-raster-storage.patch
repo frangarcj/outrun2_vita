@@ -1,0 +1,135 @@
+diff --git a/src/platform/pc_soft_d3d9.hpp b/src/platform/pc_soft_d3d9.hpp
+--- a/src/platform/pc_soft_d3d9.hpp
++++ b/src/platform/pc_soft_d3d9.hpp
+@@ -13,6 +13,7 @@
+ #include "platform/pc_shader_programs.hpp"
+ #include <map>
+ #include <memory>
++#include <stdexcept>
+ #include <string>
+ #include <vector>
+ namespace outrun::platform {
+@@ -99,9 +100,9 @@
+     void draw_primitive_up(std::uint32_t type,std::uint32_t count,const void* data,std::uint32_t stride)override;
+     std::uint32_t fvf()const{return fvf_;}
+     std::size_t debug_shaded()const override{return std::size_t(pixels_shaded);}
+-    std::size_t debug_stencil_nonzero()const override{std::size_t n=0;for(auto v:stencil_)n+=v!=0;return n;}
+-    std::uint64_t debug_colour_sum()const override{std::uint64_t s=0;for(auto v:colour_)s+=v;return s;}
+-    std::array<int,4> debug_stencil_box()const override{std::array<int,4> b{int(width_),int(height_),-1,-1};
++    std::size_t debug_stencil_nonzero()const override{require_cpu_raster();std::size_t n=0;for(auto v:stencil_)n+=v!=0;return n;}
++    std::uint64_t debug_colour_sum()const override{require_cpu_raster();std::uint64_t s=0;for(auto v:colour_)s+=v;return s;}
++    std::array<int,4> debug_stencil_box()const override{require_cpu_raster();std::array<int,4> b{int(width_),int(height_),-1,-1};
+         for(std::size_t k=0;k<stencil_.size();++k)if(stencil_[k]){const int x=int(k%width_),y=int(k/width_);
+             b[0]=std::min(b[0],x);b[1]=std::min(b[1],y);b[2]=std::max(b[2],x);b[3]=std::max(b[3],y);}return b;}
+     std::uint32_t buffer_size(std::uint32_t h)override{auto* o=object(h);return o?std::uint32_t(o->bytes.size()):0u;}
+@@ -127,7 +128,7 @@
+     bool write_png(const std::string& path)const;
+     std::uint32_t width()const{return width_;}
+     std::uint32_t height()const{return height_;}
+-    const std::vector<std::uint8_t>& rgba()const{return colour_;}
++    const std::vector<std::uint8_t>& rgba()const{require_cpu_raster();return colour_;}
+     std::vector<std::string> errors;
+     std::uint64_t pixels_shaded{},triangles_drawn{},pixels_depth_rejected{};
+     // Host CPU benchmark (host_nro OR2_HOST_BENCH): draws stop after the state
+@@ -144,6 +145,14 @@
+     std::uint32_t dump_frame{};
+     void hash_draw(std::uint32_t kind,std::initializer_list<std::uint32_t> args);
+ protected:
++    // External pixel backends retain resources/state but own their framebuffer.
++    // They must override every pixel operation; accidental CPU entry fails.
++    enum class RasterStorage { Cpu,External };
++    PcSoftD3D9Device(std::uint32_t width,std::uint32_t height,RasterStorage);
++    bool cpu_raster_storage()const{return cpu_raster_storage_;}
++    void require_cpu_raster()const{
++        if(!cpu_raster_storage_)throw std::logic_error("CPU raster storage is disabled");
++    }
+     struct Object {
+         std::uint32_t refs{1};
+         std::uint32_t kind{};
+@@ -177,6 +186,7 @@
+     pc_shader::V4 sample(int stage,const pc_shader::V4& c,float dudx,float dvdx,float dudy,float dvdy);
+     pc_shader::V4 fixed_function(const pc_shader::V4& diffuse,const pc_shader::V4& specular,const std::array<pc_shader::V4,8>& tc,
+                                  const std::array<pc_shader::V4,8>& tx,const std::array<pc_shader::V4,8>& ty);
++    const bool cpu_raster_storage_;
+     std::uint32_t width_,height_;
+     std::vector<std::uint8_t> colour_;
+     std::vector<float> depth_;
+diff --git a/src/platform/pc_soft_d3d9.cpp b/src/platform/pc_soft_d3d9.cpp
+--- a/src/platform/pc_soft_d3d9.cpp
++++ b/src/platform/pc_soft_d3d9.cpp
+@@ -24,8 +24,10 @@
+     (void)size;
+ }
+ }
+-PcSoftD3D9Device::PcSoftD3D9Device(std::uint32_t w,std::uint32_t h):width_(w),height_(h),colour_(std::size_t(w)*h*4,0),depth_(std::size_t(w)*h,1.f),
+-    stencil_(std::size_t(w)*h,0){
++PcSoftD3D9Device::PcSoftD3D9Device(std::uint32_t w,std::uint32_t h):PcSoftD3D9Device(w,h,RasterStorage::Cpu){}
++PcSoftD3D9Device::PcSoftD3D9Device(std::uint32_t w,std::uint32_t h,RasterStorage storage):cpu_raster_storage_(storage==RasterStorage::Cpu),
++    width_(w),height_(h),colour_(cpu_raster_storage_?std::size_t(w)*h*4:0,0),depth_(cpu_raster_storage_?std::size_t(w)*h:0,1.f),
++    stencil_(cpu_raster_storage_?std::size_t(w)*h:0,0){
+     soft_viewport_={0,0,float(w),float(h),0.f,1.f};
+     back_width_=w;back_height_=h;
+ }
+@@ -78,6 +80,7 @@
+     if(stream>=streams.size())return;rebind(streams[stream].buffer,handle);streams[stream].offset=offset;streams[stream].stride=stride;
+ }
+ void PcSoftD3D9Device::set_render_target(std::uint32_t index,std::uint32_t surface){
++    require_cpu_raster();
+     if(index!=0u){errors.push_back("SetRenderTarget: only target 0");return;}
+     if(surface==0u){errors.push_back("SetRenderTarget(0, NULL)");return;}
+     Object* next=nullptr;std::vector<std::uint8_t>* next_pixels=nullptr;
+@@ -100,6 +103,7 @@
+     soft_viewport_={0,0,float(width_),float(height_),0.f,1.f};
+ }
+ void PcSoftD3D9Device::set_depth_stencil_surface(std::uint32_t surface){
++    require_cpu_raster();
+     if(surface==depth_target_)return;
+     Object* next=nullptr;
+     if(surface!=DepthBuffer&&surface!=0u){
+@@ -117,12 +121,14 @@
+     release(old);
+ }
+ void PcSoftD3D9Device::clear(std::uint32_t argb,float depth){
++    require_cpu_raster();
+     for(std::size_t k=0;k<depth_.size();++k){
+         colour_[k*4]=std::uint8_t(argb>>16);colour_[k*4+1]=std::uint8_t(argb>>8);colour_[k*4+2]=std::uint8_t(argb);colour_[k*4+3]=std::uint8_t(argb>>24);
+         depth_[k]=depth;
+     }
+ }
+ void PcSoftD3D9Device::clear(std::uint32_t flags,std::uint32_t colour,float z,std::uint32_t stencil){
++    require_cpu_raster();
+     if(count_only)return;
+     if(flags&1u)for(std::size_t k=0;k*4<colour_.size();++k){colour_[k*4]=std::uint8_t(colour>>16);colour_[k*4+1]=std::uint8_t(colour>>8);colour_[k*4+2]=std::uint8_t(colour);colour_[k*4+3]=std::uint8_t(colour>>24);}
+     if(flags&2u)for(auto& d:depth_)d=z;
+@@ -204,6 +210,7 @@
+ }
+ std::uint32_t PcSoftD3D9Device::draw_indexed_primitive(std::uint32_t type,std::int32_t base,std::uint32_t min_index,
+     std::uint32_t vertices,std::uint32_t start,std::uint32_t count){
++    require_cpu_raster();
+     (void)min_index;(void)vertices;
+     auto* ib=object(indices);auto* ps=object(pixel_shader);
+     if(!ib)return 1;
+@@ -305,6 +312,7 @@
+     raster(poly.data(),unsigned(poly.size()));
+ }
+ void PcSoftD3D9Device::raster(const Vertex* v,unsigned n){
++    require_cpu_raster();
+     struct S { float x,y,z,iw; };
+     std::vector<S> s(n);
+     for(unsigned k=0;k<n;++k){
+@@ -527,6 +535,7 @@
+     }
+ }
+ void PcSoftD3D9Device::draw_primitive_up(std::uint32_t type,std::uint32_t count,const void* data,std::uint32_t stride){
++    require_cpu_raster();
+     const std::uint32_t fvf=fvf_;
+     if(hash_draws&&data&&count){
+         hash_draw(2,{type,count,stride});
+@@ -697,6 +706,7 @@
+     return lerp4(fetch(a,u,v),fetch(b,u,v),l-std::floor(l));
+ }
+ bool PcSoftD3D9Device::write_png(const std::string& path)const{
++    if(!cpu_raster_storage_)return false;
+     std::vector<std::uint8_t> raw;raw.reserve((width_*4+1)*height_);
+     for(std::uint32_t y=0;y<height_;++y){raw.push_back(0);const auto* row=colour_.data()+std::size_t(y)*width_*4;
+         for(std::uint32_t x=0;x<width_;++x){raw.push_back(row[x*4]);raw.push_back(row[x*4+1]);raw.push_back(row[x*4+2]);raw.push_back(255);}}

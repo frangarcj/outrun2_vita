@@ -59,7 +59,11 @@ again at every start, so copy it before you open the game again. Your saved game
 
 ## What is here
 
-This repository has the web page (`web/`) and the releases. There is no game data in either. The source code of the port is not included.
+- `web/`: the page that builds the data.
+- `port/`: the source code of the port, with [how to build it](port/README.md).
+- `vitaGL/`: the modified vitaGL that the port uses, with [its changes](vitaGL/CHANGES.md).
+
+There is no game data here or in the releases.
 
 To try the page on your computer: `python3 -m http.server -d web`, then open <http://localhost:8000>. Its tests:
 `node --test web/test/*.mjs`, with `OR2_GAME=/path/to/the/game` to try a real copy too.

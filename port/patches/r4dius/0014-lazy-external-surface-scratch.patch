@@ -1,0 +1,88 @@
+diff --git a/src/platform/pc_soft_d3d9.hpp b/src/platform/pc_soft_d3d9.hpp
+--- a/src/platform/pc_soft_d3d9.hpp
++++ b/src/platform/pc_soft_d3d9.hpp
+@@ -105,7 +105,7 @@
+     std::array<int,4> debug_stencil_box()const override{require_cpu_raster();std::array<int,4> b{int(width_),int(height_),-1,-1};
+         for(std::size_t k=0;k<stencil_.size();++k)if(stencil_[k]){const int x=int(k%width_),y=int(k/width_);
+             b[0]=std::min(b[0],x);b[1]=std::min(b[1],y);b[2]=std::max(b[2],x);b[3]=std::max(b[3],y);}return b;}
+-    std::uint32_t buffer_size(std::uint32_t h)override{auto* o=object(h);return o?std::uint32_t(o->bytes.size()):0u;}
++    std::uint32_t buffer_size(std::uint32_t h)override;
+     bool texture_level_size(std::uint32_t texture,std::uint32_t level,std::uint32_t& width,std::uint32_t& height)override;
+     PcD3DXSprite* sprite()override{return &sprite_;}
+     // Renderer-init objects (404250): cube/2D textures created empty,
+@@ -167,6 +167,8 @@
+         std::vector<float> depth;std::vector<std::uint8_t> stencil;   // depth-stencil surface contents
+     };
+     struct Query { bool active{}; std::uint32_t count{},result{}; };
++    static std::size_t surface_scratch_bytes(const Object&);
++    void ensure_surface_scratch(Object&);
+     std::vector<Query> queries_;std::uint32_t active_queries_{};
+     std::map<std::uint64_t,std::uint32_t> surfaces_;   // (texture, face, level) -> its surface (one object, as D3D)
+     std::uint32_t colour_target_{BackBuffer},depth_target_{DepthBuffer};
+diff --git a/src/platform/pc_soft_d3d9.cpp b/src/platform/pc_soft_d3d9.cpp
+--- a/src/platform/pc_soft_d3d9.cpp
++++ b/src/platform/pc_soft_d3d9.cpp
+@@ -5,6 +5,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <fstream>
++#include <limits>
+ #include <stdexcept>
+ namespace outrun::platform {
+ using pc_shader::V4;
+@@ -736,6 +737,32 @@
+     switch(format){case 21:case 22:return 4;case 23:return 2;case 75:return 4;default:return 0;}
+ }
+ }
++std::size_t PcSoftD3D9Device::surface_scratch_bytes(const Object& o){
++    const auto texel=texel_bytes(o.format);
++    if(!texel||!o.width||!o.height||o.width>std::numeric_limits<std::uint32_t>::max()/texel)
++        throw std::length_error("surface scratch pitch is not representable");
++    const auto pitch=std::size_t(o.width)*texel;
++    if(o.height>std::numeric_limits<std::size_t>::max()/pitch)
++        throw std::length_error("surface scratch extent is not representable");
++    const auto bytes=pitch*o.height;
++    if(bytes>std::numeric_limits<std::uint32_t>::max())
++        throw std::length_error("surface scratch size is not representable");
++    return bytes;
++}
++void PcSoftD3D9Device::ensure_surface_scratch(Object& o){
++    if(cpu_raster_storage_||o.kind!=KSurface||!o.parent)return;
++    const auto bytes=surface_scratch_bytes(o);
++    // Lock scratch is initially zero, not a readback of rendered GPU pixels.
++    // Repeated locks retain both its address and caller-written contents.
++    if(o.bytes.empty())o.bytes.resize(bytes);
++    else if(o.bytes.size()!=bytes)throw std::logic_error("surface scratch storage changed size");
++}
++std::uint32_t PcSoftD3D9Device::buffer_size(std::uint32_t h){
++    const auto* o=object(h);if(!o)return 0;
++    if(!cpu_raster_storage_&&o->kind==KSurface&&o->parent)
++        return static_cast<std::uint32_t>(surface_scratch_bytes(*o));
++    return static_cast<std::uint32_t>(o->bytes.size());
++}
+ std::uint32_t PcSoftD3D9Device::empty_texture(bool cube,std::uint32_t w,std::uint32_t h,std::uint32_t levels,std::uint32_t format){
+     if(!texel_bytes(format)||!w||!h)return 0;
+     if(levels==0){levels=1;for(std::uint32_t m=std::max(w,h);m>1;m>>=1)++levels;}
+@@ -769,7 +796,8 @@
+     if(face>=o->texture.faces.size()||level>=o->texture.faces[face].size())return 0;
+     Object s;s.kind=KSurface;s.parent=t;s.face=face;s.level=level;s.format=o->format;
+     s.width=o->texture.faces[face][level].width;s.height=o->texture.faces[face][level].height;
+-    s.bytes.resize(std::size_t(s.width)*s.height*texel_bytes(s.format));
++    if(cpu_raster_storage_)s.bytes.resize(std::size_t(s.width)*s.height*texel_bytes(s.format));
++    else (void)surface_scratch_bytes(s); // Validate before publishing a lazy surface.
+     const auto handle=store_object(std::move(s));
+     // Publish the cached surface before it takes a parent reference: a map
+     // allocation failure leaves only an unused monotonic handle slot.
+@@ -782,10 +810,12 @@
+     auto* o=object(t);if(!o||o->texture.cube)return 0;return surface_of(t,0,level);}
+ std::uint8_t* PcSoftD3D9Device::lock_rect(std::uint32_t s,std::uint32_t& pitch){
+     auto* o=object(s);pitch=0;if(!o||o->kind!=KSurface)return nullptr;
++    ensure_surface_scratch(*o);
+     pitch=o->width*texel_bytes(o->format);return o->bytes.data();}
+ void PcSoftD3D9Device::unlock_rect(std::uint32_t s){
+     auto* o=object(s);if(!o||o->kind!=KSurface||!o->parent)return;
+     auto* t=object(o->parent);if(!t)return;
++    ensure_surface_scratch(*o);
+     auto& dst=t->rgba[o->face][o->level];
+     const std::size_t n=std::size_t(o->width)*o->height;
+     for(std::size_t k=0;k<n;++k){

@@ -1,0 +1,169 @@
+diff --git a/src/driving/pc_f24_simd.hpp b/src/driving/pc_f24_simd.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/driving/pc_f24_simd.hpp
+@@ -0,0 +1,90 @@
++#pragma once
++// NEON forms of the binary32 fast paths of pc_x87_f24.hpp. They compute the
++// same operations in the same order as the scalar code, four lanes at a time:
++// a NEON single precision multiply or add is the correctly rounded binary32
++// operation whenever its operands and result are normal numbers or zeros,
++// which f24_dot_range() guarantees beforehand (no subnormal, overflow or NaN
++// can appear, so flush-to-zero and default-NaN never apply). No fused
++// multiply-add is used. Callers keep their scalar code for the other cases.
++#include <cstdint>
++#include <cstring>
++#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(OR2_F24_NO_SIMD)
++#include <arm_neon.h>
++#define OR2_F24_SIMD 1
++#else
++#define OR2_F24_SIMD 0
++#endif
++namespace outrun::driving::f24_simd {
++// D3DXMatrixMultiply generic x87 body (d3dx9_29 440943): element e of the
++// result adds its four products a[r*4+k]*b[k*4+c] as ((p0+p1)+p2)+p3 with k in
++// this order (it matters at 24-bit precision).
++constexpr std::uint8_t MultiplyOrder[16][4]{
++    {3,0,2,1},{1,3,2,0},{3,0,2,1},{3,2,0,1},
++    {3,0,1,2},{2,3,1,0},{1,3,0,2},{1,3,2,0},
++    {3,0,1,2},{3,2,1,0},{1,0,3,2},{3,2,1,0},
++    {3,2,0,1},{3,1,2,0},{2,1,0,3},{3,1,0,2}};
++#if OR2_F24_SIMD
++// Lanes holding a value that is neither zero nor of magnitude in [2^-30, 2^31).
++inline uint32x4_t out_of_range(uint32x4_t u){
++    const uint32x4_t magnitude=vbicq_u32(u,vdupq_n_u32(0x80000000u));
++    const uint32x4_t exponent=vshrq_n_u32(magnitude,23);
++    return vandq_u32(vtstq_u32(magnitude,magnitude),vcgtq_u32(vsubq_u32(exponent,vdupq_n_u32(97u)),vdupq_n_u32(60u)));
++}
++inline bool none(uint32x4_t m){
++    const uint32x2_t h=vorr_u32(vget_low_u32(m),vget_high_u32(m));
++    return vget_lane_u64(vreinterpret_u64_u32(h),0)==0u;
++}
++inline float32x4_t load(const std::uint8_t* p){return vreinterpretq_f32_u8(vld1q_u8(p));}
++inline void store(std::uint8_t* p,float32x4_t v){vst1q_u8(p,vreinterpretq_u8_f32(v));}
++struct MultiplyMasks {
++    // [row][step][k-1][lane]: all ones where step `step` of the element adds product k.
++    std::uint32_t m[4][4][3][4];
++    constexpr MultiplyMasks():m{}{
++        for(unsigned r=0;r<4;++r)for(unsigned i=0;i<4;++i)for(unsigned k=1;k<4;++k)for(unsigned c=0;c<4;++c)
++            m[r][i][k-1][c]=MultiplyOrder[r*4+c][i]==k?0xffffffffu:0u;
++    }
++};
++inline constexpr MultiplyMasks multiply_masks{};
++// out = a * b (three 64-byte matrices at any alignment, any overlap) when
++// every element of a and b is in range; false (out untouched) otherwise.
++inline bool multiply(std::uint8_t* out,const std::uint8_t* a,const std::uint8_t* b){
++    const float32x4_t a0=load(a),a1=load(a+16),a2=load(a+32),a3=load(a+48);
++    const float32x4_t b0=load(b),b1=load(b+16),b2=load(b+32),b3=load(b+48);
++    uint32x4_t bad=vorrq_u32(vorrq_u32(out_of_range(vreinterpretq_u32_f32(a0)),out_of_range(vreinterpretq_u32_f32(a1))),
++                             vorrq_u32(out_of_range(vreinterpretq_u32_f32(a2)),out_of_range(vreinterpretq_u32_f32(a3))));
++    bad=vorrq_u32(bad,vorrq_u32(vorrq_u32(out_of_range(vreinterpretq_u32_f32(b0)),out_of_range(vreinterpretq_u32_f32(b1))),
++                                vorrq_u32(out_of_range(vreinterpretq_u32_f32(b2)),out_of_range(vreinterpretq_u32_f32(b3)))));
++    if(!none(bad))return false;
++    const float32x4_t rows[4]{a0,a1,a2,a3};
++    float32x4_t result[4];
++    for(unsigned r=0;r<4;++r){
++        const float32x2_t lo=vget_low_f32(rows[r]),hi=vget_high_f32(rows[r]);
++        const float32x4_t p0=vmulq_f32(vdupq_lane_f32(lo,0),b0),p1=vmulq_f32(vdupq_lane_f32(lo,1),b1);
++        const float32x4_t p2=vmulq_f32(vdupq_lane_f32(hi,0),b2),p3=vmulq_f32(vdupq_lane_f32(hi,1),b3);
++        float32x4_t term[4];
++        for(unsigned i=0;i<4;++i){
++            const auto& m=multiply_masks.m[r][i];
++            float32x4_t t=vbslq_f32(vld1q_u32(m[0]),p1,p0);
++            t=vbslq_f32(vld1q_u32(m[1]),p2,t);
++            term[i]=vbslq_f32(vld1q_u32(m[2]),p3,t);
++        }
++        result[r]=vaddq_f32(vaddq_f32(vaddq_f32(term[0],term[1]),term[2]),term[3]);
++    }
++    store(out,result[0]);store(out+16,result[1]);store(out+32,result[2]);store(out+48,result[3]);
++    return true;
++}
++// q = ((x*m[0..3] + y*m[4..7]) + z*m[8..11]) + m[12..15] when the matrix and
++// the point are in range; false otherwise.
++inline bool transform_point(float q[4],const std::uint8_t* m,float x,float y,float z){
++    const float32x4_t m0=load(m),m1=load(m+16),m2=load(m+32),m3=load(m+48);
++    const float point[4]{x,y,z,0.f};
++    uint32x4_t bad=vorrq_u32(vorrq_u32(out_of_range(vreinterpretq_u32_f32(m0)),out_of_range(vreinterpretq_u32_f32(m1))),
++                             vorrq_u32(out_of_range(vreinterpretq_u32_f32(m2)),out_of_range(vreinterpretq_u32_f32(m3))));
++    bad=vorrq_u32(bad,out_of_range(vreinterpretq_u32_f32(vld1q_f32(point))));
++    if(!none(bad))return false;
++    const float32x4_t sum=vaddq_f32(vaddq_f32(vaddq_f32(vmulq_n_f32(m0,x),vmulq_n_f32(m1,y)),vmulq_n_f32(m2,z)),m3);
++    vst1q_f32(q,sum);
++    return true;
++}
++#endif
++}
+diff --git a/src/driving/pc_matrix_stack.cpp b/src/driving/pc_matrix_stack.cpp
+--- a/src/driving/pc_matrix_stack.cpp
++++ b/src/driving/pc_matrix_stack.cpp
+@@ -1,6 +1,7 @@
+ #include "driving/pc_matrix_stack.hpp"
+ #include "driving/pc_x87.hpp"
+ #include "driving/pc_x87_f24.hpp"
++#include "driving/pc_f24_simd.hpp"
+ #include <array>
+ #include <cmath>
+ #include <cstring>
+@@ -136,10 +137,17 @@ CourseProbe pc_transform_point(Bytes m,const CourseProbe& p){
+     m.check(0,64);
+ #if OR2_X87_FAST && !defined(OR2_F24_OFF)
+     {   // binary32 path (pc_x87_f24.hpp); the x87 model below when it leaves the normal range
+-        float f[16];std::memcpy(f,m.data(),64);
+         f24_bad=0;std::array<float,4> q{};
++#if OR2_F24_SIMD
++        const bool in_range=f24_simd::transform_point(q.data(),m.data(),p.x,p.y,p.z);
++#else
++        const bool in_range=false;
++#endif
++        float f[16];
++        if(!in_range)std::memcpy(f,m.data(),64);
+         const float v[3]{p.x,p.y,p.z};
+-        if(f24_dot_range(f,16)&&f24_dot_range(v,3))   // (x*m + y*m + z*m) + t: within the dot-product range
++        if(in_range){}
++        else if(f24_dot_range(f,16)&&f24_dot_range(v,3))   // (x*m + y*m + z*m) + t: within the dot-product range
+             for(unsigned c=0;c<4;++c)q[c]=((p.x*f[c]+p.y*f[4+c])+p.z*f[8+c])+f[12+c];
+         else for(unsigned c=0;c<4;++c)q[c]=x87_float(((F24(p.x)*F24(f[c])+F24(p.y)*F24(f[4+c]))+F24(p.z)*F24(f[8+c]))+F24(f[12+c]));
+         const F24 difference=F24(q[3])-F24(1.0f);
+@@ -210,8 +218,19 @@ constexpr std::uint8_t D3dxMultiplyOrder[16][4][2]{
+     {{15,13},{13,5},{14,9},{12,1}},
+     {{14,10},{13,6},{12,2},{15,14}},
+     {{15,15},{13,7},{12,3},{14,11}}};
++constexpr bool multiply_order_matches(){
++    for(unsigned e=0;e<16;++e)for(unsigned i=0;i<4;++i){
++        const unsigned k=f24_simd::MultiplyOrder[e][i];
++        if(D3dxMultiplyOrder[e][i][0]!=(e&~3u)+k||D3dxMultiplyOrder[e][i][1]!=k*4u+(e&3u))return false;
++    }
++    return true;
++}
++static_assert(multiply_order_matches(),"pc_f24_simd.hpp order differs from the D3DX table");
+ void multiply_into(Bytes out,Bytes a,Bytes b){
+     a.check(0,64);b.check(0,64);out.check(0,64);
++#if OR2_X87_FAST && !defined(OR2_F24_OFF) && OR2_F24_SIMD
++    if(f24_simd::multiply(out.data(),a.data(),b.data()))return;   // in range: the binary32 path, four lanes at a time
++#endif
+     std::array<float,16> temp{}; // D3DX computes into temporary storage for aliasing.
+     float fa[16],fb[16];         // every input is read before any output is written
+     std::memcpy(fa,a.data(),64);std::memcpy(fb,b.data(),64);
+diff --git a/src/driving/pc_d3dx.cpp b/src/driving/pc_d3dx.cpp
+--- a/src/driving/pc_d3dx.cpp
++++ b/src/driving/pc_d3dx.cpp
+@@ -1,6 +1,7 @@
+ #include "driving/pc_d3dx.hpp"
+ #include "driving/pc_x87.hpp"
+ #include "driving/pc_x87_f24.hpp"
++#include "driving/pc_f24_simd.hpp"
+ #include <array>
+ #include <cmath>
+ #include <cstring>
+@@ -127,6 +128,11 @@ constexpr std::uint8_t D3dxMultiplyOrder[16][4][2]{
+     {{14,10},{13,6},{12,2},{15,14}},
+     {{15,15},{13,7},{12,3},{14,11}}};
+ PcMatrix16 pc_d3dx_matrix_multiply(const PcMatrix16& a,const PcMatrix16& b){
++#if OR2_X87_FAST && !defined(OR2_F24_OFF) && OR2_F24_SIMD
++    {PcMatrix16 out;
++     if(f24_simd::multiply(reinterpret_cast<std::uint8_t*>(out.data()),reinterpret_cast<const std::uint8_t*>(a.data()),
++                           reinterpret_cast<const std::uint8_t*>(b.data())))return out;}
++#endif
+ #if OR2_X87_FAST && !defined(OR2_F24_OFF)
+     if(f24_dot_range(a.data(),16)&&f24_dot_range(b.data(),16)){   // binary32, no range checks needed (pc_x87_f24.hpp)
+         PcMatrix16 out{};

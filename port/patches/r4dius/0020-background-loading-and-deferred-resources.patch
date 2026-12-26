@@ -1,0 +1,1063 @@
+diff --git a/src/platform/course_world_runtime.cpp b/src/platform/course_world_runtime.cpp
+index b44e4dd..a334ac8 100644
+--- a/src/platform/course_world_runtime.cpp
++++ b/src/platform/course_world_runtime.cpp
+@@ -28,9 +28,16 @@ bool CourseWorldRuntime::admit_lane(std::uint32_t index,const std::uint8_t* data
+                                     std::string* error){
+     if(error)error->clear();
+     if(index>=lanes_.size())return reject(error,"collision lane outside four PC roots");
+-    CourseCollisionPack candidate{};
+-    if(!parse_pc_coli0200(data,size,candidate,error))return false;
+-    if(index==0u&&candidate.pc_layout.primary_polygon_count==0u)
++    auto candidate=std::make_shared<CourseCollisionPack>();
++    if(!parse_pc_coli0200(data,size,*candidate,error))return false;
++    return admit_lane(index,std::move(candidate),identity,error);
++}
++bool CourseWorldRuntime::admit_lane(std::uint32_t index,std::shared_ptr<const CourseCollisionPack> candidate,
++                                    CourseWorldSourceIdentity identity,std::string* error){
++    if(error)error->clear();
++    if(index>=lanes_.size())return reject(error,"collision lane outside four PC roots");
++    if(!candidate)return reject(error,"collision root without a parsed file");
++    if(index==0u&&candidate->pc_layout.primary_polygon_count==0u)
+         return reject(error,"primary collision root has no primary road");
+     lanes_[index]=std::move(candidate);identities_[index]=identity;loaded_[index]=true;
+     // A replacement source must receive its real transform again. Nonzero
+@@ -39,7 +46,7 @@ bool CourseWorldRuntime::admit_lane(std::uint32_t index,const std::uint8_t* data
+     prediction_={};++generation_;
+     // 43D470(lane): the header's record count - 1 (16-bit), 0 without a root
+     auto last=[&](std::uint32_t k)->std::int32_t{
+-        if(!loaded_[k])return 0;const auto t=course_collision_tables(lanes_[k],k);const auto& h=t.runs.header;
++        if(!loaded_[k])return 0;const auto t=course_collision_tables(*lanes_[k],k);const auto& h=t.runs.header;
+         if(h.size()<0x10u)return 0;return std::int32_t(std::uint16_t(h.u32(0xcu)-1u));};
+     if(index==0u){const auto n=last(1);if(n)length_offsets_[0]=length_offsets_[1]+n+1;}
+     else if(index==1u){const auto n=last(0);if(n){length_offsets_[1]=length_offsets_[0]+n+1;length_offsets_[2]=length_offsets_[1];}}
+@@ -81,7 +88,7 @@ bool CourseWorldRuntime::query_ready() const {
+ }
+ const CourseCollisionPack& CourseWorldRuntime::lane(std::uint32_t index) const {
+     if(!lane_loaded(index))throw std::out_of_range("collision lane not loaded");
+-    return lanes_[index];
++    return *lanes_[index];
+ }
+ const CourseWorldSourceIdentity& CourseWorldRuntime::source_identity(std::uint32_t index) const {
+     if(!lane_loaded(index))throw std::out_of_range("collision lane not loaded");
+@@ -91,8 +98,8 @@ driving::CourseWorldTables CourseWorldRuntime::tables() const {
+     if(!query_ready())throw std::logic_error("collision world transform not initialized");
+     driving::CourseWorldTables result{};
+     for(std::uint32_t i=0;i<lanes_.size();++i)if(loaded_[i]){
+-        result.courses[i]=course_collision_tables(lanes_[i],i);
+-        result.grids[i]=course_collision_grid(lanes_[i]);result.grids_present[i]=true;
++        result.courses[i]=course_collision_tables(*lanes_[i],i);
++        result.grids[i]=course_collision_grid(*lanes_[i]);result.grids_present[i]=true;
+     }
+     for(std::size_t i=0;i<transforms_.size();++i)if(transform_known_[i])
+         result.transforms[i]=driving::Bytes(const_cast<std::uint8_t*>(transforms_[i].data()),64u);
+@@ -110,7 +117,7 @@ bool CourseWorldRuntime::ground_at(float x,float z,float height,CourseWorldGroun
+         driving::CourseProbe point{x,height,z};
+         std::uint32_t polygon=0xffffffffu,kind=1u;
+         const auto index=driving::get_y_position_spl_chk(query,point,&polygon,nullptr,&kind);
+-        if(kind==1u||!lane_loaded(index)||polygon>=lanes_[index].quads.size()||
++        if(kind==1u||!lane_loaded(index)||polygon>=lanes_[index]->quads.size()||
+            !std::isfinite(point.y))return false;
+         const auto normal=driving::course_collision_world_normal(views.courses[index],
+             static_cast<std::int32_t>(polygon),matrices,views.transforms[index==0u?0u:1u]);
+@@ -118,7 +125,7 @@ bool CourseWorldRuntime::ground_at(float x,float z,float height,CourseWorldGroun
+             prediction_=previous_prediction;return false;
+         }
+         sample={{point.y,{normal.x,normal.y,normal.z},polygon,kind},index,
+-                lanes_[index].quads[polygon].material};
++                lanes_[index]->quads[polygon].material};
+         return true;
+     }catch(const std::exception&){
+         prediction_=previous_prediction;
+diff --git a/src/platform/course_world_runtime.hpp b/src/platform/course_world_runtime.hpp
+index 1346e44..80ed8a3 100644
+--- a/src/platform/course_world_runtime.hpp
++++ b/src/platform/course_world_runtime.hpp
+@@ -4,6 +4,7 @@
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
++#include <memory>
+ #include <string>
+ 
+ namespace outrun::platform {
+@@ -37,6 +38,9 @@ public:
+ 
+     bool admit_lane(std::uint32_t lane,const std::uint8_t* data,std::size_t size,
+                     CourseWorldSourceIdentity identity,std::string* error=nullptr);
++    // The same admission for a file already parsed.
++    bool admit_lane(std::uint32_t lane,std::shared_ptr<const CourseCollisionPack> pack,
++                    CourseWorldSourceIdentity identity,std::string* error=nullptr);
+     bool set_transform(std::uint32_t group,const std::array<float,16>& matrix,
+                        std::string* error=nullptr);
+     void reset();
+@@ -65,7 +69,7 @@ public:
+     std::int32_t length_offset(std::uint32_t lane) const {return lane<4u?length_offsets_[lane]:0;}
+ private:
+     std::array<std::int32_t,4> length_offsets_{};
+-    std::array<CourseCollisionPack,4> lanes_{};
++    std::array<std::shared_ptr<const CourseCollisionPack>,4> lanes_{};   // set while loaded_
+     std::array<CourseWorldSourceIdentity,4> identities_{};
+     std::array<bool,4> loaded_{};
+     std::array<std::array<std::uint8_t,64>,2> transforms_{};
+diff --git a/src/platform/native_runtime.cpp b/src/platform/native_runtime.cpp
+index 1f41c5d..3f6b333 100644
+--- a/src/platform/native_runtime.cpp
++++ b/src/platform/native_runtime.cpp
+@@ -1,5 +1,6 @@
+ #include "system/dev_hooks.hpp"
+ #include "platform/native_runtime.hpp"
++#include <zlib.h>
+ #include "enhancements/frame_rate.hpp"
+ #include "platform/race_variant_owners.hpp"
+ #include "platform/pc_input_devices.hpp"
+@@ -3415,12 +3416,8 @@ std::uint32_t scene_owner_fault_at(NativeStartModeState& start,std::uint32_t at,
+     if(why&&start.scene_owner_fault_reason.empty())start.scene_owner_fault_reason=why;
+     return 1u;
+ }
+-struct WorldFile {const std::vector<std::uint8_t>* bytes{};std::string path;std::uint32_t crc{};};
+-std::uint32_t world_crc32(const std::uint8_t* p,std::size_t n){
+-    std::uint32_t c=0xffffffffu;
+-    for(std::size_t i=0;i<n;++i){c^=p[i];for(int k=0;k<8;++k)c=(c>>1)^(0xedb88320u&(0u-(c&1u)));}
+-    return ~c;
+-}
++struct WorldFile {const std::vector<std::uint8_t>* bytes{};std::string path;std::uint32_t crc{};bool sz{};
++    std::shared_ptr<const CourseCollisionPack> collision;};
+ bool world_file(NativeRuntimeContext& c,std::uint32_t token,WorldFile& out){
+     const auto* p=exe_view().at(token,1);if(!p)return false;
+     std::string path;for(std::uint32_t i=0;i<200u;++i){std::uint8_t ch;if(!exe_view().u8(token+i,ch))return false;if(!ch)break;path.push_back(char(ch));}
+@@ -3429,7 +3426,8 @@ bool world_file(NativeRuntimeContext& c,std::uint32_t token,WorldFile& out){
+     const bool sz=path.size()>3u&&(path.compare(path.size()-3u,3u,".sz")==0||path.compare(path.size()-3u,3u,".SZ")==0);
+     const auto* bytes=retail_asset_guest_path(*retail,path,sz,&error);
+     if(!bytes||bytes->empty())return false;
+-    out.bytes=bytes;out.path=path;out.crc=world_crc32(bytes->data(),bytes->size());return true;
++    const auto* digest=retail_asset_digest(*retail,path,sz);
++    out.bytes=bytes;out.path=path;out.sz=sz;out.crc=digest->crc32;out.collision=digest->collision;return true;
+ }
+ std::uint32_t selected_index(const NativeRuntimeContext& c){return le32(c.game_mode.course_runtime.selected_7d30a8.data()+0x1cu);}
+ }
+@@ -3452,11 +3450,14 @@ std::uint32_t native_scene_owner_collision_43dba0(NativeRuntimeContext& c,std::u
+     std::memcpy(primary.data(),selected.matrix_7d2da0.data(),64u);
+     std::memcpy(secondary.data(),selected.matrix_7d3190.data(),64u);
+     auto& world=start.scene_owner_course_world;
+-    if(!world.admit_lane(lane,file.bytes->data(),file.bytes->size(),identity,&start.scene_owner_collision_error)||
++    if(!(file.collision?world.admit_lane(lane,std::move(file.collision),identity,&start.scene_owner_collision_error):
++             world.admit_lane(lane,file.bytes->data(),file.bytes->size(),identity,&start.scene_owner_collision_error))||
+        !world.set_transform(0u,primary,&start.scene_owner_collision_error)||
+        !world.set_transform(1u,secondary,&start.scene_owner_collision_error))
+         return scene_owner_fault_at(start,0x43dba0u,"collision root rejected");
+     state=2u;start.scene_owner_collision_state=2u;start.scene_owner_collision_bytes+=std::uint32_t(file.bytes->size());
++    // The lane owns the parsed tables: a later stage reads its file again, on the loader thread.
++    retail_asset_forget(*c.event_function36.retail_assets,file.path,file.sz);
+     return 0u;
+ }
+ // 44A080: clears the three environment slots.
+diff --git a/src/platform/pc_d3d9_state.hpp b/src/platform/pc_d3d9_state.hpp
+index 156231d..5ddf2ff 100644
+--- a/src/platform/pc_d3d9_state.hpp
++++ b/src/platform/pc_d3d9_state.hpp
+@@ -35,6 +35,11 @@ inline std::uint32_t u(float v){std::uint32_t r;std::memcpy(&r,&v,4);return r;}
+ class PcD3D9StateDevice:public PcD3D9Device {
+ public:
+     PcD3D9StateDevice(){reset_state();}
++    // Handles named before their objects exist: reserve_handles keeps count
++    // consecutive ones (the first is returned, 0: not supported), and the next
++    // object created after place_next(handle) takes that one.
++    virtual std::uint32_t reserve_handles(std::uint32_t count){(void)count;return 0;}
++    void place_next(std::uint32_t handle){placed_handle_=handle;}
+     void reset_state(){
+         render.fill(0);
+         auto rs=[&](std::uint32_t s,std::uint32_t v){render[s]=v;};
+@@ -243,5 +248,7 @@ public:
+     // Registers [lo, hi) set since the backend last uploaded them.
+     std::uint32_t vs_dirty_lo{0u},vs_dirty_hi{256u};
+     std::array<std::array<float,4>,8> ps_constants{};
++protected:
++    std::uint32_t placed_handle_{};
+ };
+ }
+diff --git a/src/platform/pc_dds.cpp b/src/platform/pc_dds.cpp
+index b9e8766..f7352a6 100644
+--- a/src/platform/pc_dds.cpp
++++ b/src/platform/pc_dds.cpp
+@@ -53,6 +53,13 @@ std::vector<std::uint8_t> pc_dds_rgba(const PcDdsTexture& t,unsigned face,unsign
+     }
+     return out;
+ }
++std::uint32_t pc_d3dx_texture_levels(const PcTextureFileRequest& q,std::uint32_t& width,std::uint32_t& height){
++    width=height=0;
++    if(!q.data||q.size<0x80u||std::memcmp(q.data,"DDS ",4)!=0)return 0;
++    height=le32(q.data+12);width=le32(q.data+16);
++    std::uint32_t chain=1;{std::uint32_t w=width,hh=height;while(w>1||hh>1){w=std::max(1u,w/2);hh=std::max(1u,hh/2);++chain;}}
++    return (q.mip_levels==0u||q.mip_levels==0xffffffffu)?chain:std::min(q.mip_levels,chain);
++}
+ bool pc_d3dx_texture_from_file(const PcTextureFileRequest& q,PcDdsTexture& t,std::string& error){
+     t=PcDdsTexture{};
+     if(!q.data||q.size<0x80u||std::memcmp(q.data,"DDS ",4)!=0){error="not a DDS file";return false;}
+@@ -72,8 +79,7 @@ bool pc_d3dx_texture_from_file(const PcTextureFileRequest& q,PcDdsTexture& t,std
+     t.cube=q.cube;
+     if(t.cube!=(caps2!=0u)){error="DDS cube flag differs from the request";return false;}
+     t.width=width;t.height=height;
+-    std::uint32_t chain=1;{std::uint32_t w=width,hh=height;while(w>1||hh>1){w=std::max(1u,w/2);hh=std::max(1u,hh/2);++chain;}}
+-    std::uint32_t wanted=(q.mip_levels==0u||q.mip_levels==0xffffffffu)?chain:std::min(q.mip_levels,chain);
++    std::uint32_t top_w,top_h;const std::uint32_t wanted=pc_d3dx_texture_levels(q,top_w,top_h);
+     t.levels=wanted;
+     const unsigned faces=t.cube?6u:1u;
+     std::size_t at=0x80;
+diff --git a/src/platform/pc_dds.hpp b/src/platform/pc_dds.hpp
+index b7d8b4b..0bd65f7 100644
+--- a/src/platform/pc_dds.hpp
++++ b/src/platform/pc_dds.hpp
+@@ -17,6 +17,9 @@ struct PcDdsTexture {
+     struct Level { std::uint32_t width{},height{}; std::vector<std::uint8_t> data; };
+     std::vector<std::vector<Level>> faces;
+ };
++// Size of level 0 and number of levels the texture of this file will have,
++// from its header alone; 0 when it is not a DDS file.
++std::uint32_t pc_d3dx_texture_levels(const PcTextureFileRequest&,std::uint32_t& width,std::uint32_t& height);
+ bool pc_d3dx_texture_from_file(const PcTextureFileRequest&,PcDdsTexture& out,std::string& error);
+ // RGBA8 texels of one level (decoding BC blocks).
+ std::vector<std::uint8_t> pc_dds_rgba(const PcDdsTexture&,unsigned face,unsigned level);
+diff --git a/src/platform/pc_pmt_loader.cpp b/src/platform/pc_pmt_loader.cpp
+index dd7d1b9..9cb150c 100644
+--- a/src/platform/pc_pmt_loader.cpp
++++ b/src/platform/pc_pmt_loader.cpp
+@@ -32,12 +32,16 @@ bool pmt_objects_step_42e4f0(PcPmtResources& r,PcPmtLoadCursor& c,PcD3D9Device&
+     s.check(o,0x3c); // fields +04..+38 are relocated by the PC; they stay offsets here
+     const auto info=s.u32(o+0x18);
+     const auto groups=s.i32(info+0x24);
+-    for(std::int32_t g=0;g<groups;++g){
++    // One group per call (the PC does a whole object): an object of a stage
++    // can have dozens of buffers.
++    if(c.group<groups){
++        const auto g=c.group++;
+         const auto group=s.u32(o+0x30)+std::uint32_t(g)*0x2cu;
+         for(std::int32_t k=0;k<s.i32(group);++k){
+             const auto slot=s.u32(o+0x08)+std::uint32_t(g)*16u+std::uint32_t(k)*4u;
+             const auto source=s.u32(s.u32(slot)+4);
+             const auto length=s.u32(group+0x1c);
++            c.cost+=length+PcPmtLoadCursor::ResourceCost;
+             const auto vb=device.create_vertex_buffer(length,0,0,1);
+             s.put32(slot,vb?upload(device,vb,video_bytes(r,source,length),length):0u);
+         }
+@@ -45,6 +49,7 @@ bool pmt_objects_step_42e4f0(PcPmtResources& r,PcPmtLoadCursor& c,PcD3D9Device&
+             const auto slot=s.u32(o+0x04)+std::uint32_t(g)*4u;
+             const auto source=s.u32(s.u32(slot)+4);
+             const auto length=s.u32(group+0x18);
++            c.cost+=length+PcPmtLoadCursor::ResourceCost;
+             const auto ib=device.create_index_buffer(length,0,0x65,1); // D3DFMT_INDEX16, D3DPOOL_MANAGED
+             s.check(source,length); // index data is copied from the system section
+             s.put32(slot,ib?upload(device,ib,r.system.data()+source,length):0u);
+@@ -56,7 +61,8 @@ bool pmt_objects_step_42e4f0(PcPmtResources& r,PcPmtLoadCursor& c,PcD3D9Device&
+             material_setup_40fd70(s.sub(rec,0x18),s.sub(material,0x58),s.sub(group,0x2c),device,cache,globals);
+         }
+     }
+-    ++c.object_95b230;
++    if(c.group<groups)return false;
++    c.group=0;++c.object_95b230;
+     if(c.object_95b230<r.object_count_0c)return false;
+     c.offset_95b234+=r.object_count_0c*0x3cu;
+     return true;
+@@ -87,6 +93,7 @@ bool pmt_textures_step_42e8c0(PcPmtResources& r,PcPmtLoadCursor& c,PcD3D9Device&
+     q.width=q.height=0xffffffffu;q.usage=0;q.format=0;q.pool=1;q.filter=1;q.colour_key=0;
+     if(caps2){q.cube=true;q.mip_levels=0xffffffffu;q.mip_filter=1;}
+     else{q.cube=false;q.mip_levels=4;q.mip_filter=3;}
++    c.cost+=q.size+PcPmtLoadCursor::ResourceCost;
+     s.put32(slot,device.create_texture_from_file(q));
+     c.texture_record_957be0+=0x14;
+     ++c.texture_95b22c;
+diff --git a/src/platform/pc_pmt_loader.hpp b/src/platform/pc_pmt_loader.hpp
+index e1eedd4..ae56edd 100644
+--- a/src/platform/pc_pmt_loader.hpp
++++ b/src/platform/pc_pmt_loader.hpp
+@@ -20,6 +20,10 @@ struct PcPmtResources {
+     driving::Bytes view(){return driving::Bytes(system.data(),system.size());}
+ };
+ struct PcPmtLoadCursor {
++    std::int32_t group{};          // next group of the object being loaded
++    // Work handed to the device so far: bytes, and a fixed price per resource.
++    static constexpr std::size_t ResourceCost=8192;
++    std::size_t cost{};
+     std::uint32_t object_95b230{},offset_95b234{},texture_95b22c{},texture_record_957be0{};
+ };
+ void pmt_objects_begin_42e490(PcPmtResources&,PcPmtLoadCursor&);
+diff --git a/src/platform/pc_scene_renderer.cpp b/src/platform/pc_scene_renderer.cpp
+index 123d31a..227df14 100644
+--- a/src/platform/pc_scene_renderer.cpp
++++ b/src/platform/pc_scene_renderer.cpp
+@@ -2,6 +2,7 @@
+ #include <chrono>
+ #include <cstdio>
+ #include "platform/pc_scene_renderer.hpp"
++#include "platform/retail_asset_store.hpp"
+ #include "enhancements/frame_rate.hpp"
+ #include "driving/pc_d3dx.hpp"
+ #include <memory>
+@@ -18,12 +19,12 @@ using driving::Bytes;
+ PcSceneRenderer::PcSceneRenderer(PcD3D9Device& device):device_(device),matrix_arena_(64u*64u),
+     matrices_{Bytes(matrix_arena_.data(),matrix_arena_.size()),0,0,64}{
+     flush_=std::make_unique<PcFlushContext>(PcFlushContext{device_,globals_,
+-        [this](std::uint32_t r)->PcPmtResources*{auto it=banks_.find(r);return it==banks_.end()?nullptr:it->second;},
++        [this](std::uint32_t r)->PcPmtResources*{return bank_resources(r);},
+         pc_colour_list_alt_408c80,1});
+     flush_->resident=flush_->bank;
+     driving::pc_matrix_identity(matrices_);
+     queue_=std::make_unique<PcRenderContext>(PcRenderContext{opaque_,alpha_,view_,matrices_,
+-        [this](std::uint32_t r)->const PcModelBank*{auto it=owned_banks_.find(r);return it==owned_banks_.end()?nullptr:&it->second->model;},7});
++        [this](std::uint32_t r)->const PcModelBank*{auto* b=published_bank(r);return b?&b->model:nullptr;},7});
+     camera_live_fe8_.resize(0x64c);camera_live_bb0_.resize(0x438);camera_live_750_.resize(0x5460);
+     queue_->immediate_8999b0=1;
+     if(device_.defers())queue_->deferred_override=[this](std::uint32_t resource,std::uint32_t offset,std::uint32_t value){
+@@ -92,12 +93,23 @@ void PcSceneRenderer::step_banks(double budget_ms){
+     if(pending_banks_.empty())return;
+     OR2_PERF_ZONE("bank queue");
+     const auto start=std::chrono::steady_clock::now();
+-    while(!pending_banks_.empty()){
++    // A device on other threads creates the resources after this returns: the
++    // time spent here says nothing about it, so a frame also has a work limit.
++    std::size_t cost=0;
++    while(!pending_banks_.empty()&&cost<StepBankCost){
+         auto& p=pending_banks_.front();
++        const auto cost_before=p.cursor.cost;
+         bool done=false;
++        const auto step=std::chrono::steady_clock::now();
++        const bool texture=p.textures;const auto item=texture?p.cursor.texture_95b22c:p.cursor.object_95b230;
+         try{done=step_bank(p);}
+         catch(const std::exception& e){++bank_failures;last_error="bank "+std::to_string(p.resource)+": PMT loader: "+e.what();
+             pending_banks_.erase(pending_banks_.begin());continue;}
++        cost+=p.cursor.cost-cost_before;
++        if(retail_asset_trace){
++            const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-step).count();
++            if(ms>=3.0)retail_asset_trace(texture?"bank texture":"bank object",std::to_string(p.resource).c_str(),item,ms);
++        }
+         if(done){const auto resource=p.resource;auto bank=std::move(p.bank);pending_banks_.erase(pending_banks_.begin());install_bank(resource,std::move(bank));}
+         if(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()>=budget_ms)break;
+     }
+@@ -113,17 +125,23 @@ bool PcSceneRenderer::load_bank(std::uint32_t resource,std::vector<std::uint8_t>
+         if(!p.bank)return false;
+         pmt_objects_begin_42e490(p.bank->resources,p.cursor);
+     }
++    const auto whole=std::chrono::steady_clock::now();
+     try{while(!step_bank(p)){}}
+     catch(const std::exception& e){error=std::string("PMT loader: ")+e.what();return false;}
+     install_bank(resource,std::move(p.bank));
++    if(retail_asset_trace)retail_asset_trace("bank at once",std::to_string(resource).c_str(),0,
++        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-whole).count());
+     error.clear();return true;
+ }
+ void PcSceneRenderer::install_bank(std::uint32_t resource,std::unique_ptr<Bank> bank){
+-    PcRenderHold hold(device_);   // deferred flushes look banks up and read them
++    if(resource>=BankSlots)throw std::out_of_range("bank outside the 7C2800 table");
+     auto& r=bank->resources;
++    if(resource!=0x57u){   // on the device now; race_effects reads the DDS headers of 57
++        r.video=nullptr;r.video_size=0;std::vector<std::uint8_t>().swap(bank->pmt);
++    }
+     bank->model=PcModelBank{resource,r.view(),r.object_count_0c};
+-    banks_[resource]=&bank->resources;
+-    owned_banks_[resource]=std::move(bank);
++    auto& owned=owned_banks_[resource];owned=std::move(bank);
++    banks_[resource].store(owned.get(),std::memory_order_release);
+     for(std::size_t i=0;i<pending_swaps_406630.size();){   // 406630 swaps asked before this bank was resident
+         const auto [token,texture]=pending_swaps_406630[i];
+         if((token>>16)==resource){pending_swaps_406630.erase(pending_swaps_406630.begin()+std::ptrdiff_t(i));(void)texture_swap_406630(token,texture);device_.release(texture);}
+diff --git a/src/platform/pc_scene_renderer.hpp b/src/platform/pc_scene_renderer.hpp
+index b73dcdb..f9c6e4a 100644
+--- a/src/platform/pc_scene_renderer.hpp
++++ b/src/platform/pc_scene_renderer.hpp
+@@ -17,6 +17,8 @@
+ #include "driving/pc_camera.hpp"
+ #include "driving/pc_race_camera.hpp"
+ #include "platform/frontend_vehicle_data.hpp"
++#include <array>
++#include <atomic>
+ #include <map>
+ #include <memory>
+ #include <functional>
+@@ -97,6 +99,7 @@ public:
+     bool queue_bank(std::uint32_t resource,std::vector<std::uint8_t> pmt,std::string& error);
+     bool bank_queued(std::uint32_t resource)const;
+     void step_banks(double budget_ms);
++    static constexpr std::size_t StepBankCost=160u*1024u;
+     // Inflated PMT bytes of a resource ID (the display loads a missing bank
+     // through it; false when the resource is not available).
+     std::function<bool(std::uint32_t resource,std::vector<std::uint8_t>& pmt)> bank_source;
+@@ -126,7 +129,7 @@ public:
+         const std::function<void(driving::PcEnvironmentFrame&,const driving::CourseCollisionTables&,driving::PcEnvironmentBlendContext&)>& fn);
+     driving::PcMatrixStack& matrices(){return matrices_;}
+     // scn-efc: loaded bank resources (nullptr when the bank is not loaded).
+-    PcPmtResources* bank_resources(std::uint32_t resource){auto it=banks_.find(resource);return it==banks_.end()?nullptr:it->second;}
++    PcPmtResources* bank_resources(std::uint32_t resource){auto* b=published_bank(resource);return b?&b->resources:nullptr;}
+     // scn-efc: display callbacks owned outside the renderer (41BD10 PART_EFC);
+     // returns true when the callback was handled.
+     std::function<bool(std::uint32_t callback)> external_display;
+@@ -239,7 +242,12 @@ private:
+     std::array<std::uint8_t,24> nearest_7d2d58_{};
+     PcD3D9Device& device_;
+     PcRenderGlobals globals_;
+-    std::map<std::uint32_t,PcPmtResources*> banks_;
++    // Installed banks, by resource. They are complete before they get here and
++    // stay until the renderer goes: deferred flushes read them on their own
++    // thread while the owner installs others.
++    static constexpr std::uint32_t BankSlots=0x223u;   // 7C2800 table
++    std::array<std::atomic<Bank*>,BankSlots> banks_{};
++    Bank* published_bank(std::uint32_t r)const{return r<BankSlots?banks_[r].load(std::memory_order_acquire):nullptr;}
+     std::unique_ptr<PcFlushContext> flush_;
+     std::vector<std::uint8_t> matrix_arena_;
+     driving::PcMatrixStack matrices_;
+diff --git a/src/platform/pc_soft_d3d9.cpp b/src/platform/pc_soft_d3d9.cpp
+index 092f72a..d7bea3f 100644
+--- a/src/platform/pc_soft_d3d9.cpp
++++ b/src/platform/pc_soft_d3d9.cpp
+@@ -1,3 +1,4 @@
++#include <utility>
+ #include <cstring>
+ #include "platform/pc_soft_d3d9.hpp"
+ #include <algorithm>
+@@ -33,12 +34,21 @@ PcSoftD3D9Device::PcSoftD3D9Device(std::uint32_t w,std::uint32_t h,RasterStorage
+     back_width_=w;back_height_=h;
+ }
+ std::uint32_t PcSoftD3D9Device::store_object(Object&& value){
++    if(const auto h=std::exchange(placed_handle_,0u)){
++        if(h>objects_.size()||objects_[h-1])throw std::logic_error("software device handle was not reserved");
++        objects_[h-1]=std::make_unique<Object>(std::move(value));return h;
++    }
+     // Keep object handles distinct from the reserved back/depth/query handles.
+     if(objects_.size()>=std::size_t(BackBuffer)-1u)
+         throw std::overflow_error("software device object handles exhausted");
+     objects_.push_back(std::make_unique<Object>(std::move(value)));
+     return static_cast<std::uint32_t>(objects_.size());
+ }
++std::uint32_t PcSoftD3D9Device::reserve_handles(std::uint32_t count){
++    if(objects_.size()+count>=std::size_t(BackBuffer)-1u)throw std::overflow_error("software device object handles exhausted");
++    const auto first=static_cast<std::uint32_t>(objects_.size()+1u);
++    objects_.resize(objects_.size()+count);return first;
++}
+ void PcSoftD3D9Device::add_ref(std::uint32_t handle){if(auto* o=object(handle))++o->refs;}
+ std::uint32_t PcSoftD3D9Device::create_occlusion_query(){
+     queries_.push_back({});return QueryBase+std::uint32_t(queries_.size()-1u);
+diff --git a/src/platform/pc_soft_d3d9.hpp b/src/platform/pc_soft_d3d9.hpp
+index 8585bb9..0cb0ed4 100644
+--- a/src/platform/pc_soft_d3d9.hpp
++++ b/src/platform/pc_soft_d3d9.hpp
+@@ -48,6 +48,7 @@ public:
+     PcSoftD3D9Device(std::uint32_t width,std::uint32_t height);
+     PcSoftD3D9Device(const PcSoftD3D9Device&)=delete;
+     PcSoftD3D9Device& operator=(const PcSoftD3D9Device&)=delete;
++    std::uint32_t reserve_handles(std::uint32_t count)override;
+     std::uint32_t create_vertex_buffer(std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t)override;
+     std::uint32_t create_index_buffer(std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t)override;
+     std::uint8_t* lock(std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t)override;
+diff --git a/src/platform/pc_sound.cpp b/src/platform/pc_sound.cpp
+index 1673e13..a4cb1f2 100644
+--- a/src/platform/pc_sound.cpp
++++ b/src/platform/pc_sound.cpp
+@@ -102,6 +102,7 @@ std::int32_t PcSound::load_42f620(std::uint32_t slot,const std::string& name){
+     auto& st=slot_state_[slot];
+     if(st==0u){st=1u;return 0;}
+     if(st==1u){
++        if(file_ready&&!file_ready(name))return 0;   // still being read
+         std::vector<std::uint8_t> bytes;std::string e;
+         if(!read_file||!read_file(name,bytes,e))error("sound bank "+name+": "+(e.empty()?"no reader":e));
+         else{parse_42f4c0(bytes,slot);++stats.loads;stats.load_bytes+=bytes.size();}
+diff --git a/src/platform/pc_sound.hpp b/src/platform/pc_sound.hpp
+index ef69e7d..2265a86 100644
+--- a/src/platform/pc_sound.hpp
++++ b/src/platform/pc_sound.hpp
+@@ -30,6 +30,8 @@ public:
+     using FileReader=std::function<bool(const std::string& name,std::vector<std::uint8_t>& bytes,std::string& error)>;
+     static constexpr std::uint32_t Ids=0x241u,Slots=12u,Channels=17u,Layers=16u;
+     FileReader read_file;                 // "Sound/<name>" of the retail tree
++    // 42F620 polls its open file: false while a background read of the name is running (unset: read at once).
++    std::function<bool(const std::string&)> file_ready;
+     bool ready{};                         // 95B248 (the audio device is open)
+     std::uint32_t language_95b210{};      // 427DB0: 4493C0
+     std::uint32_t voice_set_754b0c{4u};   // .data 4 (SPRACE)
+diff --git a/src/platform/race_area_runtime.cpp b/src/platform/race_area_runtime.cpp
+index 0eb4959..78d0577 100644
+--- a/src/platform/race_area_runtime.cpp
++++ b/src/platform/race_area_runtime.cpp
+@@ -109,7 +109,7 @@ struct Service {
+         return false;
+     }
+     bool resident(std::uint32_t id){
+-        if(o.released.count(id))return false;
++        if(o.released.count(id)||o.loading.count(id))return false;
+         return start_resident(id)||o.requested.count(id)!=0u;
+     }
+     std::string resource_path(std::uint32_t id){
+@@ -117,6 +117,35 @@ struct Service {
+         const auto p=o.memory.u32(0x633558u+id*4u);
+         return p?exe_string(p):std::string();
+     }
++    static bool compressed(const std::string& name){
++        return name.size()>3&&(name.compare(name.size()-3,3,".sz")==0||name.compare(name.size()-3,3,".SZ")==0);
++    }
++    // The file behind an EXE path token is in memory (44F880's answer); a
++    // missing token or store is left to the owner that reads it.
++    bool file_ready(std::uint32_t token){
++        if(token==0u||!retail_asset_loader_active()||!retail())return true;
++        const auto name=exe_string(token);
++        return retail_asset_ready(*retail(),name,compressed(name));
++    }
++    // Advances the 448AD0 requests: once the file is in memory its bank goes on
++    // the renderer's queue, and the resource is resident when the bank is.
++    void step_requests(){
++        for(auto it=o.loading.begin();it!=o.loading.end();){
++            const auto id=it->first;auto& l=it->second;
++            if(!l.queued){
++                if(!retail_asset_ready(*retail(),l.path,true)){++it;continue;}
++                l.queued=true;
++                std::string error;
++                if(!retail_asset_guest_path(*retail(),l.path,true,&error)){
++                    it=o.loading.erase(it);o.requested.erase(id);
++                    missing(0x448ad0u,"resource "+hex(id)+" path "+l.path+" unreadable: "+error);continue;
++                }
++                queue_bank(id);
++            }
++            if(r&&r->bank_queued(id)){++it;continue;}
++            it=o.loading.erase(it);
++        }
++    }
+     // 4F0910 / 4F0CB0 / 43D470 helpers
+     std::uint16_t course_end(unsigned type){
+         const auto tables=c.start_mode.scene_owner_course_world.tables();
+@@ -132,19 +161,26 @@ struct Service {
+         std::uint32_t k=0;while(k<RaceAreaSlotCount&&o.slots[k].pc.word0)++k;
+         if(k==RaceAreaSlotCount)missing_value(0x44fd20u,"no free async slot (44F920 returns 0: the PC then returns a null slot)");
+         auto* store=retail();if(!store)missing_value(0x44fd80u,"no retail store for "+name);
++        auto& s=o.slots[k];s=NativeRaceAreaRuntime::Slot{};
++        s.pc.word0=1;s.pc.state=1;s.path=path;s.mode=mode;s.name=name;
++        if(file_ready(path))finish_44f990(s);
++        return RaceAreaSlotBase+k*0x30u;
++    }
++    // The transfer of a slot whose file is in memory: state 4.
++    void finish_44f990(NativeRaceAreaRuntime::Slot& s){
++        const auto name=s.name;const auto path=s.path,mode=s.mode;
+         const bool sz=name.size()>3&&name.compare(name.size()-3,3,".sz")==0;
+         std::string error;
+-        const auto* bytes=retail_asset_guest_path(*store,name,sz,&error);
++        const auto* bytes=retail_asset_guest_path(*retail(),name,sz,&error);
+         if(!bytes)missing_value(0x44f990u,"file "+name+" unreadable: "+error);
+         const auto base=RaceAreaAllocationBase+(o.next_allocation++%0x1eu)*RaceAreaAllocationWindow;
+         std::vector<std::uint8_t> image;
+         if(!race_area_loader_image(*bytes,sz,base,mode,image,error))missing_value(0x44f990u,name+": "+error);
+         if(image.size()>RaceAreaAllocationWindow)missing_value(0x44f990u,name+": larger than the synthetic window");
+         o.allocations[base]=std::move(image);++o.allocations_gen;
+-        auto& s=o.slots[k];s=NativeRaceAreaRuntime::Slot{};
++        s=NativeRaceAreaRuntime::Slot{};
+         s.pc.word0=1;s.pc.state=4;s.path=path;s.mode=mode;s.pc.dest_24=base;s.pc.size_28=0;s.name=name;   // request {path,0,0,..,mode}
+         s.pc.handle_14=base+std::uint32_t(o.allocations[base].size()-8u);
+-        return RaceAreaSlotBase+k*0x30u;
+     }
+     NativeRaceAreaRuntime::Slot* slot(std::uint32_t a){
+         if(a<RaceAreaSlotBase||a>=RaceAreaSlotBase+RaceAreaSlotCount*0x30u||(a-RaceAreaSlotBase)%0x30u)return nullptr;
+@@ -280,6 +316,11 @@ struct Service {
+             if(a[0]>=0x223u)return 0u;
+             const auto path=resource_path(a[0]);
+             std::string error;
++            if(retail_asset_loader_active()&&r&&!path.empty()&&retail()){
++                o.requested.insert(a[0]);o.released.erase(a[0]);
++                if(!r->bank_loaded(a[0])){o.loading.emplace(a[0],NativeRaceAreaRuntime::Loading{path,false});step_requests();}
++                return 0u;
++            }
+             if(path.empty()||!retail()||!retail_asset_guest_path(*retail(),path,true,&error))
+                 return missing(0x448ad0u,"resource "+hex(a[0])+" path "+path+" unreadable");
+             o.requested.insert(a[0]);o.released.erase(a[0]);
+@@ -287,8 +328,8 @@ struct Service {
+         case 0x4299c0:case 0x42dfb0:routed(pc);return 0u;   // 2D / model bank release (area end): the runtime keeps its banks resident
+         case 0x4f21c0:routed(pc);if(!native_rob_motion_group_release_4f21c0(c,a[0]))missing_value(pc,c.race.robots.motion_tables.error);return 0u;
+         case 0x448990:routed(pc);if(a[0]<0x223u){o.released.insert(a[0]);o.requested.erase(a[0]);}return 0u;
+-        case 0x448960:routed(pc);return resident(a[0])?1u:0u;
+-        case 0x448980:routed(pc);return 1u;                                 // requests complete synchronously
++        case 0x448960:routed(pc);step_requests();return resident(a[0])?1u:0u;
++        case 0x448980:routed(pc);step_requests();return o.loading.empty()?1u:0u;   // without the loader thread, requests complete at once
+         case 0x448820:routed(pc);return resident(a[0])?1u:0u;               // +10 == 1 && +14 == 7
+         case 0x448810:{
+             if(!r)missing_value(pc,"no renderer (bank object count)");
+@@ -296,7 +337,8 @@ struct Service {
+             const auto* bank=r->queue_context().bank(a[0]);return bank?bank->object_count:0u;}
+         // ---- async loader (44FD80 mode 7 / 44F880 / 44FC60) ------------------
+         case 0x44fd80:routed(pc);return submit_44fd80(a[0],a[1]);
+-        case 0x44f880:{routed(pc);const auto* s=slot(a[0]);
++        case 0x44f880:{routed(pc);auto* s=slot(a[0]);
++            if(s&&s->pc.state==1u&&file_ready(s->path))finish_44f990(*s);
+             return driving::pc_async_slot_finished_44f880(s!=nullptr,s?s->pc.word0:0u,s?std::int32_t(s->pc.state):0);}
+         case 0x44fc60:{
+             routed(pc);auto* s=slot(a[0]);
+@@ -319,8 +361,13 @@ struct Service {
+             }
+             return 0u;}
+         // ---- START world lanes (same native owners as 49BA80) --------------
+-        case 0x43dba0:routed(pc);return native_scene_owner_collision_43dba0(c,a[0],a[1]);
+-        case 0x44aa80:routed(pc);return native_scene_owner_environment_44aa80(c,a[0],a[1],a[2]);
++        case 0x43dba0:routed(pc);
++            if(a[1]<4u&&start.scene_owner_collision_lane_state[a[1]]!=2u&&!file_ready(a[0]))return 1u;
++            return native_scene_owner_collision_43dba0(c,a[0],a[1]);
++        case 0x44aa80:routed(pc);
++            {bool ready=true;for(unsigned lane=0;lane<3u;++lane)if(start.scene_owner_environment_states[lane]!=2u&&!file_ready(a[lane]))ready=false;
++            if(!ready)return 1u;}
++            return native_scene_owner_environment_44aa80(c,a[0],a[1],a[2]);
+         // ---- course-prog: stage-object lanes (84CE70.. owner below; START's lane-0 results adopted): begin ----
+         case 0x4f10d0:routed(pc);return object_load(false,a[0],a[1]);
+         case 0x4f0430:routed(pc);return object_load(true,a[0],a[1]);
+@@ -410,6 +457,7 @@ struct Service {
+         auto& L=object_lane(dynamic,lane,pc);
+         if(L.state==0u){
+             if(token==0u){L.state=2u;return 0u;}
++            if(!file_ready(token))return 1u;                       // the transfer is running
+             const auto name=exe_string(token);
+             auto* store=retail();if(!store)missing_value(0x44fd80u,"no retail store for "+name);
+             const bool sz=name.size()>3&&(name.compare(name.size()-3,3,".sz")==0||name.compare(name.size()-3,3,".SZ")==0);
+@@ -552,9 +600,7 @@ struct Service {
+     bool bank_bytes(std::uint32_t id,std::vector<std::uint8_t>& pmt,std::string& error){
+         if(r->bank_source&&r->bank_source(id,pmt))return true;
+         const auto path=resource_path(id);
+-        const auto* bytes=path.empty()||!retail()?nullptr:retail_asset_guest_path(*retail(),path,true,&error);
+-        if(bytes){pmt=*bytes;return true;}
+-        return false;
++        return !path.empty()&&retail()&&retail_asset_take_guest_path(*retail(),path,true,pmt,&error);   // the bank is its only user
+     }
+     // A 448AD0 request starts loading its bank onto the device a little each
+     // frame (PcSceneRenderer::step_banks), as the PC loads it in the background.
+@@ -563,6 +609,20 @@ struct Service {
+         std::vector<std::uint8_t> pmt;std::string error;
+         if(bank_bytes(id,pmt,error))(void)r->queue_bank(id,std::move(pmt),error);
+     }
++    // The PC's START has its models on the device before the race is shown
++    // (448980 gates it). Banks are otherwise loaded when first drawn, which for
++    // the traffic models fell in the middle of the race.
++    void preload_start_banks(){
++        const auto load=[&](std::uint32_t id){
++            if(id>=0x223u||!r||r->bank_loaded(id)||!resident(id))return;
++            const auto path=resource_path(id);
++            if(path.size()<7u||path.compare(path.size()-7u,7u,"_pmt.sz")!=0)return;
++            (void)ensure_bank(id);
++        };
++        const auto& s=c.start_mode;
++        for(std::uint32_t k=0;k<s.scene_owner_resource_count&&k<s.scene_owner_resource_ids.size();++k)load(s.scene_owner_resource_ids[k]);
++        for(auto id:s.scene_owner_list_836850)load(id);
++    }
+     bool ensure_bank(std::uint32_t id){
+         if(!r)return false;
+         if(r->bank_loaded(id))return true;
+@@ -844,23 +904,42 @@ struct RoadIo {
+     static std::uint32_t submit(void* u,const driving::PcRoadTableRequest& rq){
+         auto& io=*static_cast<RoadIo*>(u);auto& o=*io.o;
+         auto* store=io.c->event_function36.retail_assets;
++        const std::uint32_t handle=1u+ ++o.road_requests;
++        if(store&&!retail_asset_ready(*store,rq.path,Service::compressed(rq.path)))o.road_pending.emplace_back(handle,rq);
++        else transfer(io,rq);
++        return handle;
++    }
++    static void transfer(RoadIo& io,const driving::PcRoadTableRequest& rq){
++        auto& o=*io.o;
++        auto* store=io.c->event_function36.retail_assets;
+         if(!store)throw std::runtime_error("road table "+rq.path+": no retail store");
+         std::string error;
+         const bool sz=rq.path.size()>3&&rq.path.compare(rq.path.size()-3,3,".sz")==0;
+         const auto* bytes=retail_asset_guest_path(*store,rq.path,sz,&error);
+         if(!bytes)throw std::runtime_error("road table "+rq.path+": "+error);
+-        std::vector<std::uint8_t> image;
+-        if(!race_area_loader_image(*bytes,sz,0u,rq.flags,image,error))throw std::runtime_error("road table "+rq.path+": "+error);
+-        const std::size_t n=image.size()-8u;
++        // 44F980: a .sz starts with its payload size. The tables reach 600 KB and
++        // land during the race: one copy, straight into their region.
++        const std::size_t head=sz?4u:0u;
++        if(bytes->size()<head||(sz&&le32(bytes->data())!=bytes->size()-head))
++            throw std::runtime_error("road table "+rq.path+": inflated .sz size word does not match its payload");
++        const std::size_t n=bytes->size()-head;
+         auto& region=rq.region==driving::PcRoadTableRegion::Primary?o.road_primary:rq.region==driving::PcRoadTableRegion::Preload?o.road_preload:o.road_secondary;
+         // 44F990 with a destination reads the file's size (not the request
+         // size) there; a larger file would overrun the PC table.
+         if(std::size_t(rq.offset)+n>region.size())throw std::runtime_error("road table "+rq.path+" ("+std::to_string(n)+" bytes) overruns its region");
+-        std::memcpy(region.data()+rq.offset,image.data(),n);
+-        ++o.road_requests;o.road_bytes+=std::uint32_t(n);
+-        return 1u+o.road_requests;
++        if(n)std::memcpy(region.data()+rq.offset,bytes->data()+head,n);
++        o.road_bytes+=std::uint32_t(n);
++    }
++    static std::uint32_t finished(void* u,std::uint32_t handle){   // 44F880: 1 once transferred
++        auto& io=*static_cast<RoadIo*>(u);auto& pending=io.o->road_pending;
++        for(auto it=pending.begin();it!=pending.end();++it){
++            if(it->first!=handle)continue;
++            const auto rq=it->second;
++            if(!retail_asset_ready(*io.c->event_function36.retail_assets,rq.path,Service::compressed(rq.path)))return 0u;
++            pending.erase(it);transfer(io,rq);return 1u;
++        }
++        return 1u;
+     }
+-    static std::uint32_t finished(void*,std::uint32_t){return 1u;}   // synchronous transfer: state 4
+     static void release(void*,std::uint32_t){}
+ };
+ }
+@@ -1020,6 +1099,7 @@ bool native_race_area_display(NativeRuntimeContext& c,PcSceneRenderer& r,std::ui
+     sync_start_lanes(c,o);
+     rebuild(c,o,&r);
+     Service sv{c,o,&r};
++    if(area&&o.preloaded_init!=o.inits){o.preloaded_init=o.inits;sv.preload_start_banks();}
+     auto& draws=o.draw_list;draws.clear();                  // reused: no per-frame allocation
+     auto& matrices=r.matrices();
+     PcRaceContext ctx{o.memory,matrices,[&sv](const PcRaceCall& k){return sv(k);},&draws};
+diff --git a/src/platform/race_area_runtime.hpp b/src/platform/race_area_runtime.hpp
+index 5be9c76..c1f9873 100644
+--- a/src/platform/race_area_runtime.hpp
++++ b/src/platform/race_area_runtime.hpp
+@@ -100,6 +100,8 @@ struct NativeRaceAreaRuntime {
+     std::uint32_t next_allocation{};
+     struct Slot { PcRaceAsyncSlot pc{}; std::uint32_t path{},mode{}; std::string name; };
+     std::array<Slot,RaceAreaSlotCount> slots{};
++    // Road tables still being read: 1 + index is the request's handle.
++    std::vector<std::pair<std::uint32_t,driving::PcRoadTableRequest>> road_pending;
+     // START lanes mirrored into 7D306C/7D3070 (44C310 run by 49BA80).
+     std::array<std::uint32_t,2> start_lane_crc{},start_lane_state{};
+     std::uint32_t start_lane_reset_count{0xffffffffu};
+@@ -118,6 +120,11 @@ struct NativeRaceAreaRuntime {
+     std::array<std::uint32_t,3> shader_mode_89edbc{};
+     // Resources this module requested (448AD0) / released (448990).
+     std::set<std::uint32_t> requested,released;
++    // 448AD0 requests whose file or bank is still loading (background loader only):
++    // not resident yet, and 448980 answers 0 until the list is empty.
++    struct Loading { std::string path;bool queued{}; };
++    std::map<std::uint32_t,Loading> loading;
++    std::uint32_t preloaded_init{};       // inits whose START resources are on the device
+     // Race-manager hook (event 359 owner): 4502C0 4502D0 450300 450310
+     // 450380 450130 44FF10 ... Return true with eax when answered.
+     std::function<bool(const PcRaceCall&,std::uint32_t& eax)> race_manager;
+diff --git a/src/platform/retail_asset_store.cpp b/src/platform/retail_asset_store.cpp
+index f85e41d..4487f38 100644
+--- a/src/platform/retail_asset_store.cpp
++++ b/src/platform/retail_asset_store.cpp
+@@ -1,19 +1,32 @@
+ #include "platform/retail_asset_store.hpp"
+ #include "platform/frontend_vehicle_data.hpp"
+ #include <array>
++#include <chrono>
+ #include <cstdio>
+ #include <cstring>
+ #include <limits>
+ #include <utility>
+ #include <zlib.h>
++#include <algorithm>
++#include <condition_variable>
++#include <deque>
+ #include <map>
++#include <mutex>
++#include <thread>
+ #ifndef _WIN32
+ #include <strings.h>
+ #endif
+ #include "system/files.hpp"
+ 
+ namespace outrun::platform {
++void (*retail_asset_trace)(const char*,const char*,std::size_t,double)=nullptr;
+ namespace {
++struct TraceTimer {
++    std::chrono::steady_clock::time_point start=retail_asset_trace?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
++    void done(const char* what,const std::string& name,std::size_t bytes)const{
++        if(retail_asset_trace)retail_asset_trace(what,name.c_str(),bytes,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
++    }
++};
+ struct ResourcePath { std::uint32_t id,mode; const char* path; bool inflate_for_owner; };
+ 
+ // Mirrors the original resource table entries exercised by the current native
+@@ -92,18 +105,38 @@ bool inflate_exact(const std::vector<std::uint8_t>& input,std::vector<std::uint8
+     if(input.size()>std::numeric_limits<uInt>::max()){fail(error,"compressed retail asset too large");return false;}
+     stream.avail_in=static_cast<uInt>(input.size());
+     if(inflateInit(&stream)!=Z_OK){fail(error,"zlib inflateInit failed");return false;}
+-    std::array<std::uint8_t,64u*1024u> chunk{};
+-    int rc=Z_OK;
++    // The first words name the size of most archives (a size word, or the two
++    // sections of a PMT): one allocation instead of a growing buffer.
++    std::array<std::uint8_t,16> head{};
++    stream.next_out=reinterpret_cast<Bytef*>(head.data());stream.avail_out=static_cast<uInt>(head.size());
++    int rc=inflate(&stream,Z_NO_FLUSH);
++    std::size_t size=head.size()-stream.avail_out;
++    if(size>max_bytes){inflateEnd(&stream);fail(error,"inflated retail asset exceeds limit");return false;}
++    output.assign(head.data(),head.data()+size);
++    if(rc==Z_OK){
++        const auto word=[&](std::size_t at){return std::uint64_t(head[at])|std::uint64_t(head[at+1])<<8u|std::uint64_t(head[at+2])<<16u|std::uint64_t(head[at+3])<<24u;};
++        const std::uint64_t limit=std::min<std::uint64_t>(max_bytes,std::uint64_t(input.size())*1040u);
++        std::uint64_t guess=0;
++        for(const std::uint64_t n:{word(0)+4u,word(8)+word(12)+16u})if(n>input.size()&&n<=limit&&!guess)guess=n;
++        output.resize(std::size_t(guess?guess:std::min<std::uint64_t>(limit,std::max<std::uint64_t>(size+1u,std::uint64_t(input.size())*3u))));
++    }
+     while(rc==Z_OK){
+-        stream.next_out=reinterpret_cast<Bytef*>(chunk.data());
+-        stream.avail_out=static_cast<uInt>(chunk.size());
+-        rc=inflate(&stream,Z_NO_FLUSH);
+-        const auto produced=chunk.size()-stream.avail_out;
+-        if(produced>max_bytes-output.size()){
+-            inflateEnd(&stream);output.clear();fail(error,"inflated retail asset exceeds limit");return false;
++        if(size==output.size()){
++            // Full: either the stream ends here or the guess was short.
++            std::uint8_t extra=0;
++            stream.next_out=&extra;stream.avail_out=1;
++            rc=inflate(&stream,Z_NO_FLUSH);
++            if(stream.avail_out)continue;
++            if(size>=max_bytes){inflateEnd(&stream);output.clear();fail(error,"inflated retail asset exceeds limit");return false;}
++            output.resize(std::min<std::size_t>(max_bytes,size*2u));output[size++]=extra;
++            continue;
+         }
+-        output.insert(output.end(),chunk.data(),chunk.data()+produced);
++        const auto room=std::min<std::size_t>(output.size()-size,std::numeric_limits<uInt>::max());
++        stream.next_out=reinterpret_cast<Bytef*>(output.data()+size);stream.avail_out=static_cast<uInt>(room);
++        rc=inflate(&stream,Z_NO_FLUSH);
++        size+=room-stream.avail_out;
+     }
++    output.resize(size);
+     const bool ok=rc==Z_STREAM_END&&stream.avail_in==0u;
+     inflateEnd(&stream);
+     if(!ok){output.clear();fail(error,"retail .sz is not one complete zlib stream");return false;}
+@@ -126,6 +159,8 @@ namespace {
+ // Linux) needs each path component matched against the real directory names.
+ std::string case_resolved(const std::string& root,const std::string& rel){
+     static std::map<std::string,std::string> resolved;
++    static std::mutex mutex;   // the loader thread resolves names too
++    const std::lock_guard<std::mutex> lock(mutex);
+     if(const auto it=resolved.find(root+"|"+rel);it!=resolved.end())return it->second;
+     std::string dir=root.empty()?".":root,out;
+     for(std::size_t start=0;start<=rel.size();){
+@@ -173,15 +208,17 @@ bool retail_asset_read_relative(RetailAssetStore& store,const std::string& relat
+                                 std::vector<std::uint8_t>& bytes,std::size_t max_bytes,
+                                 std::string* error){
+     if(error)error->clear();
++    const TraceTimer trace;
+     const auto path=retail_asset_path(store,relative);
+     if(path.empty()){fail(error,"invalid retail relative path");return false;}
+     std::FILE* file=std::fopen(path.c_str(),"rb");if(!file){fail(error,"retail file missing");return false;}
++    std::setvbuf(file,nullptr,_IONBF,0);   // whole-file reads: straight into bytes, not a block at a time
+     if(std::fseek(file,0,SEEK_END)!=0){std::fclose(file);fail(error,"cannot size retail file");return false;}
+     const auto length=std::ftell(file);if(length<0||static_cast<std::uint64_t>(length)>max_bytes){std::fclose(file);fail(error,"retail file exceeds size limit");return false;}
+     std::rewind(file);bytes.resize(static_cast<std::size_t>(length));
+     const auto got=bytes.empty()?0u:std::fread(bytes.data(),1,bytes.size(),file);const int extra=std::fgetc(file);std::fclose(file);
+     if(got!=bytes.size()||extra!=EOF){bytes.clear();fail(error,"retail file read mismatch");return false;}
+-    ++store.file_reads;store.bytes_read+=bytes.size();return true;
++    ++store.file_reads;store.bytes_read+=bytes.size();trace.done("read",relative,bytes.size());return true;
+ }
+ 
+ bool retail_asset_read_relative_inflated(RetailAssetStore& store,const std::string& relative,
+@@ -189,7 +226,9 @@ bool retail_asset_read_relative_inflated(RetailAssetStore& store,const std::stri
+                                          std::string* error){
+     std::vector<std::uint8_t> compressed;
+     if(!retail_asset_read_relative(store,relative,compressed,max_bytes,error))return false;
+-    return inflate_exact(compressed,bytes,max_bytes,error);
++    const TraceTimer trace;
++    const bool ok=inflate_exact(compressed,bytes,max_bytes,error);
++    trace.done("inflate",relative,bytes.size());return ok;
+ }
+ 
+ const LoaderAssetRecord* retail_asset_lookup(RetailAssetStore& store,
+@@ -233,16 +272,118 @@ const LoaderAssetRecord* retail_asset_lookup(RetailAssetStore& store,
+     return &store.loader_cache.emplace(k,std::move(record)).first->second;
+ }
+ 
++namespace {
++RetailAssetDigest make_digest(const std::string& relative,const std::vector<std::uint8_t>& bytes){
++    RetailAssetDigest d;d.crc32=std::uint32_t(::crc32(0u,bytes.data(),uInt(bytes.size())));   // files are below 128 MiB
++    const auto slash=relative.find_last_of('/');
++    if(relative.compare(slash==std::string::npos?0u:slash+1u,5u,"coli_")==0){
++        auto pack=std::make_shared<CourseCollisionPack>();
++        if(parse_pc_coli0200(bytes.data(),bytes.size(),*pack))d.collision=std::move(pack);   // the owner's own parse reports a bad file
++    }
++    return d;
++}
++// Files being read by the loader thread, by path_cache key. Only the bytes
++// cross threads: the store itself belongs to the calling thread.
++struct Loader {
++    struct Job { std::string root,relative;bool inflate{},done{},ok{};std::vector<std::uint8_t> bytes;std::uint64_t read{};bool digested{};RetailAssetDigest digest; };
++    std::mutex mutex;std::condition_variable work,finished;
++    std::map<std::string,Job> jobs;std::deque<std::string> queue;bool active{};
++    void run(){
++        for(;;){
++            std::unique_lock<std::mutex> lock(mutex);
++            work.wait(lock,[&]{return !queue.empty();});
++            auto& job=jobs[queue.front()];queue.pop_front();   // map nodes do not move
++            lock.unlock();
++            RetailAssetStore reader;reader.root=job.root;
++            const bool ok=job.inflate?retail_asset_read_relative_inflated(reader,job.relative,job.bytes):
++                                      retail_asset_read_relative(reader,job.relative,job.bytes);
++            // Texture banks have no digest reader.
++            if(ok&&job.inflate&&job.relative.find("_pmt.")==std::string::npos){
++                const TraceTimer trace;
++                job.digest=make_digest(job.relative,job.bytes);job.digested=true;
++                trace.done("digest",job.relative,job.bytes.size());
++            }
++            lock.lock();job.read=reader.bytes_read;job.ok=ok;job.done=true;lock.unlock();
++            finished.notify_all();
++        }
++    }
++};
++Loader& loader(){static auto* const instance=new Loader;return *instance;}   // outlives the detached thread
++// Moves a finished file into the store; wait: also one still being read.
++bool adopt_loaded(RetailAssetStore& store,const std::string& cache_key,bool wait){
++    auto& l=loader();
++    if(!l.active)return false;
++    std::unique_lock<std::mutex> lock(l.mutex);
++    const auto it=l.jobs.find(cache_key);
++    if(it==l.jobs.end())return false;
++    if(!it->second.done){if(!wait)return false;l.finished.wait(lock,[&]{return it->second.done;});}
++    const bool ok=it->second.ok;
++    if(ok){++store.file_reads;store.bytes_read+=it->second.read;store.path_cache[cache_key]=std::move(it->second.bytes);
++        if(it->second.digested)store.digests[cache_key]=std::move(it->second.digest);}
++    l.jobs.erase(it);return ok;
++}
++std::string path_key(const std::string& relative,bool inflate_sz){return (inflate_sz?"I:":"R:")+relative;}
++}
++void retail_asset_loader_start(std::function<void()> thread_setup){
++    auto& l=loader();
++    if(l.active)return;
++    l.active=true;
++    std::thread([setup=std::move(thread_setup),&l]{if(setup)setup();l.run();}).detach();
++}
++bool retail_asset_loader_active(){return loader().active;}
++bool retail_asset_ready(RetailAssetStore& store,const std::string& guest_path,bool inflate_sz){
++    auto& l=loader();
++    if(!l.active)return true;
++    const auto relative=normalize_relative(guest_path);
++    if(relative.empty())return true;
++    const auto cache_key=path_key(relative,inflate_sz);
++    if(store.path_cache.count(cache_key))return true;
++    {
++        const std::lock_guard<std::mutex> lock(l.mutex);
++        const auto it=l.jobs.find(cache_key);
++        if(it==l.jobs.end()){
++            auto& job=l.jobs[cache_key];job.root=store.root;job.relative=relative;job.inflate=inflate_sz;
++            l.queue.push_back(cache_key);l.work.notify_one();return false;
++        }
++        if(!it->second.done)return false;
++    }
++    (void)adopt_loaded(store,cache_key,false);
++    return true;
++}
++bool retail_asset_take_loaded(RetailAssetStore& store,const std::string& guest_path,bool inflate_sz,
++                              std::vector<std::uint8_t>& bytes){
++    const auto it=store.path_cache.find(path_key(normalize_relative(guest_path),inflate_sz));
++    if(it==store.path_cache.end())return false;
++    bytes=std::move(it->second);store.digests.erase(it->first);store.path_cache.erase(it);return true;
++}
++const RetailAssetDigest* retail_asset_digest(RetailAssetStore& store,const std::string& guest_path,bool inflate_sz){
++    const auto relative=normalize_relative(guest_path);const auto cache_key=path_key(relative,inflate_sz);
++    const auto bytes=store.path_cache.find(cache_key);
++    if(bytes==store.path_cache.end())return nullptr;
++    auto it=store.digests.find(cache_key);
++    if(it==store.digests.end())it=store.digests.emplace(cache_key,make_digest(relative,bytes->second)).first;
++    return &it->second;
++}
++void retail_asset_forget(RetailAssetStore& store,const std::string& guest_path,bool inflate_sz){
++    const auto cache_key=path_key(normalize_relative(guest_path),inflate_sz);
++    store.path_cache.erase(cache_key);store.digests.erase(cache_key);
++}
++bool retail_asset_take_guest_path(RetailAssetStore& store,const std::string& guest_path,bool inflate_sz,
++                                  std::vector<std::uint8_t>& bytes,std::string* error){
++    return retail_asset_guest_path(store,guest_path,inflate_sz,error)&&retail_asset_take_loaded(store,guest_path,inflate_sz,bytes);
++}
++
+ const std::vector<std::uint8_t>* retail_asset_guest_path(
+     RetailAssetStore& store,const std::string& guest_path,bool inflate_sz,
+     std::string* error){
+     if(error)error->clear();
+     const auto relative=normalize_relative(guest_path);
+     if(relative.empty()){fail(error,"invalid guest asset path");return nullptr;}
+-    const std::string cache_key=(inflate_sz?"I:":"R:")+relative;
++    const std::string cache_key=path_key(relative,inflate_sz);
+     if(auto it=store.path_cache.find(cache_key);it!=store.path_cache.end()){
+         ++store.cache_hits;return &it->second;
+     }
++    if(adopt_loaded(store,cache_key,true))return &store.path_cache.find(cache_key)->second;   // being read now
+     std::vector<std::uint8_t> bytes;
+     const bool ok=inflate_sz?
+         retail_asset_read_relative_inflated(store,relative,bytes,128u*1024u*1024u,error):
+diff --git a/src/platform/retail_asset_store.hpp b/src/platform/retail_asset_store.hpp
+index 5aa90dd..94be64d 100644
+--- a/src/platform/retail_asset_store.hpp
++++ b/src/platform/retail_asset_store.hpp
+@@ -1,13 +1,23 @@
+ #pragma once
++#include "platform/course_collision_pack.hpp"
+ #include "platform/loader_asset_pack.hpp"
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
+ #include <map>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+ namespace outrun::platform {
+ 
++// What a file's owner derives from its bytes. The loader thread works it out
++// with the read: a course's collision file reaches 800 KB and lands mid-race.
++struct RetailAssetDigest {
++    std::uint32_t crc32{};
++    std::shared_ptr<const CourseCollisionPack> collision;   // a valid coli_* file only
++};
++
+ // r151: the PC installation is the source of truth.  This store resolves the
+ // same resource-id/mode pairs that the original async loader uses, but reads
+ // the retail files lazily from disk.  Generated renderer caches are separate
+@@ -16,11 +26,16 @@ struct RetailAssetStore {
+     std::string root;
+     std::map<std::uint64_t,LoaderAssetRecord> loader_cache;
+     std::map<std::string,std::vector<std::uint8_t>> path_cache;
++    std::map<std::string,RetailAssetDigest> digests;   // by path_cache key, for as long as its bytes
+     std::uint32_t file_reads{};
+     std::uint64_t bytes_read{};
+     std::uint32_t cache_hits{};
+ };
+ 
++// Diagnostics: called after every file read, decompression and long bank step
++// with its duration, on the thread that did it (unset: nothing is timed).
++extern void (*retail_asset_trace)(const char* what,const char* name,std::size_t bytes,double ms);
++
+ bool retail_asset_store_open(RetailAssetStore& store,const std::string& root,
+                              std::string* error=nullptr);
+ bool retail_asset_store_is_game_root(const std::string& root);
+@@ -37,6 +52,28 @@ const std::vector<std::uint8_t>* retail_asset_guest_path(
+     RetailAssetStore& store,const std::string& guest_path,bool inflate_sz,
+     std::string* error=nullptr);
+ 
++// Background loading. The PC reads its files on a loader thread and its owners
++// poll for them; without retail_asset_loader_start every read stays on the
++// calling thread and retail_asset_ready always answers true.
++// thread_setup runs first on the loader thread (priority, core).
++void retail_asset_loader_start(std::function<void()> thread_setup={});
++bool retail_asset_loader_active();
++// True once retail_asset_guest_path answers for this path without touching the
++// disk. The first call queues the file. A file that cannot be read also becomes
++// ready: the owner's own read then reports it.
++bool retail_asset_ready(RetailAssetStore& store,const std::string& guest_path,bool inflate_sz);
++// As retail_asset_guest_path, but the caller becomes the bytes' only owner:
++// the store forgets them.
++bool retail_asset_take_guest_path(RetailAssetStore& store,const std::string& guest_path,bool inflate_sz,
++                                  std::vector<std::uint8_t>& bytes,std::string* error=nullptr);
++// The digest of a file retail_asset_guest_path answered for (null: it did not).
++const RetailAssetDigest* retail_asset_digest(RetailAssetStore& store,const std::string& guest_path,bool inflate_sz);
++// Drops a file from memory; the next request reads it again.
++void retail_asset_forget(RetailAssetStore& store,const std::string& guest_path,bool inflate_sz);
++// Takes the bytes only if they are already in memory.
++bool retail_asset_take_loaded(RetailAssetStore& store,const std::string& guest_path,bool inflate_sz,
++                              std::vector<std::uint8_t>& bytes);
++
+ bool retail_asset_read_relative(RetailAssetStore& store,const std::string& relative,
+                                 std::vector<std::uint8_t>& bytes,
+                                 std::size_t max_bytes=128u*1024u*1024u,
+diff --git a/src/runtime/game_host.cpp b/src/runtime/game_host.cpp
+index 7ac75cc..2ae56b5 100644
+--- a/src/runtime/game_host.cpp
++++ b/src/runtime/game_host.cpp
+@@ -277,6 +277,7 @@ bool menu_platform(void* user,unsigned pc,const unsigned* args,std::size_t count
+ // Retail file names differ in case from the 771AD8 table (Beach_wave.ogg,
+ // or2ed1.ogg ...): exact name first, then a case-insensitive match in Sound/.
+ bool read_sound_file(GameHost& s,const char* name,std::vector<std::uint8_t>& bytes,std::string& error){
++    if(pf::retail_asset_take_loaded(*s.retail,std::string("Sound/")+name,false,bytes))return true;   // read in the background
+     if(pf::retail_asset_read_relative(*s.retail,std::string("Sound/")+name,bytes,64u*1024u*1024u,&error))return true;
+     const auto dir=pf::retail_asset_path(*s.retail,"Sound");
+     std::vector<std::string> names;
+@@ -1195,6 +1196,7 @@ bool open_frontend(GameHost& host,pf::NativeRuntimeContext& context,pf::RetailAs
+     host.audio_open=true;host.audio_clock_started=false;host.audio_dropped=0;audio_thread().start(host);
+     // PC sound driver (95B248 set by 42EBF0, slots emptied by 424600).
+     context.pc_sound.read_file=[&host](const std::string& name,std::vector<std::uint8_t>& bytes,std::string& e){return read_sound_file(host,name.c_str(),bytes,e);};
++    context.pc_sound.file_ready=[&host](const std::string& name){return pf::retail_asset_ready(*host.retail,"Sound/"+name,false);};
+     context.pc_sound.ready=true;context.pc_sound.boot_424600();host.menu_audio.bind_driver(&context.pc_sound);
+     fe.title_widgets->effect(&host,menu_effect);fe.title_widgets->volume(&host,menu_volume);fe.license_owners->platform(&host,menu_platform);
+     state.frontend_effect_user=&host;state.frontend_effect=menu_effect;

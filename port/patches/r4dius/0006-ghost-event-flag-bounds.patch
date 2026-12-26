@@ -1,0 +1,37 @@
+diff --git a/src/platform/race_ghosts_runtime.cpp b/src/platform/race_ghosts_runtime.cpp
+index 3cd34dc..0ac2d26 100644
+--- a/src/platform/race_ghosts_runtime.cpp
++++ b/src/platform/race_ghosts_runtime.cpp
+@@ -1,4 +1,5 @@
+ #include "enhancements/frame_rate.hpp"
++#include "platform/event_flag_snapshot.hpp"
+ #include "platform/race_end_runtime.hpp"
+ #include "platform/bulk_fallback.hpp"
+ #include "platform/race_ghosts_runtime.hpp"
+@@ -374,7 +375,7 @@ bool native_ghost_car_display(NativeRuntimeContext& c,PcSceneRenderer& r,std::ui
+         m.map(0x799d18u,reinterpret_cast<std::uint8_t*>(&player_ptr),4);m.map(0x7804b0u,player.data(),0x10f0u);
+         m.map(RaceManagerState::base,reinterpret_cast<std::uint8_t*>(&c.race.manager.state),sizeof(RaceManagerState));   // 7D39F0 (44FF10)
+         m.map(0x7c23e0u,c.event_function36.frontend_profiles.active.data(),c.event_function36.frontend_profiles.active.size());   // 7C24C9 option byte
+-        std::array<std::uint8_t,0x200> flags{};for(std::size_t i=0;i<flags.size();++i)flags[i]=std::uint8_t(c.event_state.slots[i].flags);
++        auto flags=driving::event_flag_snapshot(c.event_state);
+         m.map(0x79fb48u,flags.data(),flags.size());
+         m.map(0x842038u,g.alpha_842038.data(),g.alpha_842038.size());
+         PcRaceContext ctx{m,matrices,[&](const PcRaceCall& k)->std::uint32_t{
+diff --git a/src/platform/event_flag_snapshot.hpp b/src/platform/event_flag_snapshot.hpp
+new file mode 100644
+index 0000000..43a1b26
+--- /dev/null
++++ b/src/platform/event_flag_snapshot.hpp
+@@ -0,0 +1,12 @@
++#pragma once
++#include "driving/pc_common_control.hpp"
++
++namespace outrun::driving {
++// Map only the event flag table. Reading a larger snapshot also reads past
++// slots[409] into unrelated host state; missing guest bytes must stay unmapped.
++inline std::array<std::uint8_t,PcEventSlotCount> event_flag_snapshot(const PcEventControlState& state){
++    std::array<std::uint8_t,PcEventSlotCount> flags{};
++    for(std::size_t i=0;i<flags.size();++i)flags[i]=state.slots[i].flags;
++    return flags;
++}
++}

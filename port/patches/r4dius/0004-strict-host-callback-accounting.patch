@@ -1,0 +1,13 @@
+diff --git a/src/runtime/game_host.cpp b/src/runtime/game_host.cpp
+index cf43a5d..64990c3 100644
+--- a/src/runtime/game_host.cpp
++++ b/src/runtime/game_host.cpp
+@@ -884,7 +884,7 @@ void event_invoke(void* user,std::uint32_t callback,std::uint32_t work,std::uint
+         else if(scene.invoke(callback,0,event_id,s.runtime->mode_state.current,s.runtime->game_mode.game_variant))++s.pc_scene_callbacks;
+         else if(pf::native_race_requests_event(*s.runtime,callback,work,scene.matrices()))++s.pc_scene_callbacks;   // event 0x190 (variant 5)
+         else if(pf::native_bulk_event_invoke(*s.runtime,callback,work,scene.matrices()))++s.pc_scene_callbacks;   // translated original
+-#if defined(OR2_HOST_HOOKS)
++#if defined(OR2_HOST_HOOKS)||defined(OR2_STRICT_PLATFORM_CALLBACKS)
+         // Callbacks whose work the native platform does instead (not missing code): 398 sound loop
+         // 427F70, 405 title owner 49E490/49E4A0 (445BE0), 406 Win32 message pump 414940/414980/414BB0.
+         else if(!(callback==0x427f70u||callback==0x49e490u||callback==0x49e4a0u||callback==0x414940u||callback==0x414980u||callback==0x414bb0u))

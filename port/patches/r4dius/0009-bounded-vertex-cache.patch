@@ -1,0 +1,101 @@
+--- a/src/platform/pc_soft_d3d9.cpp
++++ b/src/platform/pc_soft_d3d9.cpp
+@@ -157,11 +157,15 @@
+     for(unsigned f=0;f<o.texture.faces.size();++f)for(unsigned l=0;l<o.texture.faces[f].size();++l)o.rgba[f].push_back(pc_dds_rgba(o.texture,f,l));
+     objects_.push_back(std::move(o));return std::uint32_t(objects_.size());}
+ bool PcSoftD3D9Device::shade_vertex(std::uint32_t index,std::int32_t base,Vertex& out){
++    std::array<V4,256> constants;
++    static_assert(sizeof(constants)==sizeof(vs_constants),"vertex constant layout");
++    std::memcpy(constants.data(),vs_constants.data(),sizeof constants);
++    return shade_vertex(index,base,constants.data(),out);
++}
++bool PcSoftD3D9Device::shade_vertex(std::uint32_t index,std::int32_t base,const V4* constants,Vertex& out){
+     auto* decl=object(declaration);auto* vs=object(vertex_shader);
+     if(!decl||!vs||vs->kind!=KVs)return false;
+-    pc_shader::VsState s;std::array<V4,256> c;
+-    for(unsigned k=0;k<256;++k)c[k]={vs_constants[k][0],vs_constants[k][1],vs_constants[k][2],vs_constants[k][3]};
+-    s.C=c.data();
++    pc_shader::VsState s;s.C=constants;
+     for(auto& v:s.V)v={0,0,0,1};
+     for(const auto& e:decl->elements){
+         if(e.stream==PcDeclEndStream)break;
+@@ -192,13 +196,11 @@
+     auto* ib=object(indices);auto* ps=object(pixel_shader);
+     if(!ib)return 1;
+     ps_=ps&&ps->kind==KPs?&ps->program:nullptr;
+-    auto index=[&](std::uint32_t k){std::uint16_t v;std::memcpy(&v,ib->bytes.data()+std::size_t(k)*2,2);return v;};
+-    std::map<std::uint32_t,Vertex> cache;
+-    auto vertex=[&](std::uint32_t i)->const Vertex*{
+-        auto it=cache.find(i);if(it!=cache.end())return &it->second;
+-        Vertex v{};if(!shade_vertex(i,base,v))return nullptr;return &cache.emplace(i,v).first->second;};
+-    const std::size_t total=type==5?std::size_t(count)+2:type==4?std::size_t(count)*3:0;
+-    if(!total||(std::size_t(start)+total)*2>ib->bytes.size())return 1;
++    auto index=[&](std::size_t k){std::uint16_t v;std::memcpy(&v,ib->bytes.data()+std::size_t(k)*2,2);return v;};
++    const std::uint64_t required=type==5?std::uint64_t(count)+2:type==4?std::uint64_t(count)*3:0;
++    const std::size_t available=ib->bytes.size()/2;
++    if(!required||start>available||required>available-start)return 1;
++    const auto total=static_cast<std::size_t>(required);
+     note_dip_state(count);
+     if(hash_draws)hash_draw(1,{type,std::uint32_t(base),min_index,vertices,start,count});
+     if(count_only)return 0;
+@@ -217,11 +219,38 @@
+             if(dbg_me>=lo&&dbg_me<=hi)keep=true;
+             p+=n;if(*p==',')++p;}
+         if(!keep)return 0;}
++    // A draw-local constant snapshot and a bounded reusable dense cache avoid
++    // copying 4 KiB and allocating a map node for every decoded vertex.
++    std::array<V4,256> constants;
++    static_assert(sizeof(constants)==sizeof(vs_constants),"vertex constant layout");
++    std::memcpy(constants.data(),vs_constants.data(),sizeof constants);
++    unsigned low=65535,high=0;
++    for(std::size_t k=0;k<total;++k){const auto i=index(std::size_t(start)+k);low=std::min(low,unsigned(i));high=std::max(high,unsigned(i));}
++    constexpr unsigned DenseVertexLimit=4096;
++    const auto span=high-low+1;const bool dense=span<=DenseVertexLimit;
++    if(dense){
++        if(vertex_cache_.capacity()<DenseVertexLimit){vertex_cache_.reserve(DenseVertexLimit);vertex_stamps_.reserve(DenseVertexLimit);}
++        if(vertex_cache_.size()<span){vertex_cache_.resize(span);vertex_stamps_.resize(span);}
++        if(++vertex_generation_==0){std::fill(vertex_stamps_.begin(),vertex_stamps_.end(),0);vertex_generation_=1;}
++    }
++    std::map<std::uint32_t,Vertex> cache;
++    auto vertex=[&](std::uint32_t i)->const Vertex*{
++        if(dense){const auto slot=i-low;
++            if(vertex_stamps_[slot]!=vertex_generation_){
++                Vertex v{};if(!shade_vertex(i,base,constants.data(),v))return nullptr;
++                vertex_cache_[slot]=v;vertex_stamps_[slot]=vertex_generation_;
++            }
++            return &vertex_cache_[slot];
++        }
++        auto it=cache.find(i);if(it!=cache.end())return &it->second;
++        Vertex v{};if(!shade_vertex(i,base,constants.data(),v))return nullptr;
++        return &cache.emplace(i,v).first->second;
++    };
+     float bmin[3]{1e30f,1e30f,1e30f},bmax[3]{-1e30f,-1e30f,-1e30f};std::uint32_t culled_w=0;
+     for(std::uint32_t p=0;p<count;++p){
+         std::uint32_t a,b,c;
+-        if(type==5){a=index(start+p);b=index(start+p+1);c=index(start+p+2);if(p&1)std::swap(a,b);}
+-        else{a=index(start+p*3);b=index(start+p*3+1);c=index(start+p*3+2);}
++        if(type==5){a=index(std::size_t(start)+p);b=index(std::size_t(start)+p+1);c=index(std::size_t(start)+p+2);if(p&1)std::swap(a,b);}
++        else{a=index(std::size_t(start)+std::size_t(p)*3);b=index(std::size_t(start)+std::size_t(p)*3+1);c=index(std::size_t(start)+std::size_t(p)*3+2);}
+         const Vertex* va=vertex(a);const Vertex* vb=vertex(b);const Vertex* vc=vertex(c);
+         if(!va||!vb||!vc)return 1;
+         if(dbg_stats)for(const Vertex* q:{va,vb,vc}){if(q->pos[3]<=0.f){++culled_w;continue;}for(unsigned k=0;k<3;++k){const float v=q->pos[k]/q->pos[3];bmin[k]=std::fmin(bmin[k],v);bmax[k]=std::fmax(bmax[k],v);}}
+--- a/src/platform/pc_soft_d3d9.hpp
++++ b/src/platform/pc_soft_d3d9.hpp
+@@ -169,6 +169,7 @@
+     void rebind(std::uint32_t& slot,std::uint32_t handle);
+     struct Vertex { float pos[4]; pc_shader::V4 d[2],t[8];float fog; };
+     bool shade_vertex(std::uint32_t index,std::int32_t base,Vertex&);
++    bool shade_vertex(std::uint32_t index,std::int32_t base,const pc_shader::V4* constants,Vertex&);
+     void triangle(const Vertex&,const Vertex&,const Vertex&);
+     virtual void raster(const Vertex*,unsigned n);
+     pc_shader::V4 sample(int stage,const pc_shader::V4& c,float dudx,float dvdx,float dudy,float dvdy);
+@@ -183,6 +184,9 @@
+     const PcShaderProgram* ps_{};
+     bool pretransformed_{};     // raster(): Vertex::pos is x,y,z,rhw in pixels
+     std::vector<Vertex> up_vertices_; // DrawPrimitiveUP decode buffer (reused)
++    std::vector<Vertex> vertex_cache_;
++    std::vector<std::uint32_t> vertex_stamps_;
++    std::uint32_t vertex_generation_{};
+     PcSoftD3DXSprite sprite_{*this};
+ };
+ }

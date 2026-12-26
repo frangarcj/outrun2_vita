@@ -1,0 +1,26 @@
+--- a/src/platform/pc_soft_d3d9.cpp
++++ b/src/platform/pc_soft_d3d9.cpp
+@@ -181,7 +181,10 @@
+         case 5:{const auto* p=b->bytes.data()+at;v={float(p[0]),float(p[1]),float(p[2]),float(p[3])};break;}
+         default:break;
+         }
+-        for(const auto& in:vs->program.inputs)if(in.usage==e.usage&&in.usage_index==e.usage_index)s.V[in.reg]=v;
++        for(const auto& in:vs->program.inputs)if(in.usage==e.usage&&in.usage_index==e.usage_index){
++            if(in.reg>=16){errors.push_back("vertex shader input register out of range");return false;}
++            s.V[in.reg]=v;
++        }
+     }
+     pc_shader_run_vs(vs->program,s);
+     std::memcpy(out.pos,&s.oPos,16);
+@@ -237,8 +240,9 @@
+     auto vertex=[&](std::uint32_t i)->const Vertex*{
+         if(dense){const auto slot=i-low;
+             if(vertex_stamps_[slot]!=vertex_generation_){
+-                Vertex v{};if(!shade_vertex(i,base,constants.data(),v))return nullptr;
+-                vertex_cache_[slot]=v;vertex_stamps_[slot]=vertex_generation_;
++                // Write decoded vertices straight into their retained cache slots.
++                if(!shade_vertex(i,base,constants.data(),vertex_cache_[slot]))return nullptr;
++                vertex_stamps_[slot]=vertex_generation_;
+             }
+             return &vertex_cache_[slot];
+         }

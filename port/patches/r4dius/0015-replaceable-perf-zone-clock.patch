@@ -1,0 +1,26 @@
+diff --git a/src/system/perf.hpp b/src/system/perf.hpp
+--- a/src/system/perf.hpp
++++ b/src/system/perf.hpp
+@@ -17,12 +17,18 @@ inline bool& pc_perf_enabled(){static bool on=false;return on;}
+ inline std::vector<PcPerfZone*>& pc_perf_zones(){static std::vector<PcPerfZone*> z;return z;}
+ inline PcPerfZone::PcPerfZone(const char* n):name(n){pc_perf_zones().push_back(this);}
+ #if defined(__aarch64__)
+-inline std::uint64_t pc_perf_now(){std::uint64_t t;__asm__ volatile("mrs %0, cntpct_el0":"=r"(t));return t;}
+-inline std::uint64_t pc_perf_freq(){std::uint64_t f;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(f));return f;}
++inline std::uint64_t pc_perf_default_now(){std::uint64_t t;__asm__ volatile("mrs %0, cntpct_el0":"=r"(t));return t;}
++inline std::uint64_t pc_perf_default_freq(){std::uint64_t f;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(f));return f;}
+ #else
+-inline std::uint64_t pc_perf_now(){return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+-inline std::uint64_t pc_perf_freq(){return 1000000000u;}
++inline std::uint64_t pc_perf_default_now(){return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
++inline std::uint64_t pc_perf_default_freq(){return 1000000000u;}
+ #endif
++// A port may replace the zone clock (a CPU cycle counter, say) before
++// profiling starts; zones then report that clock's time at its frequency.
++struct PcPerfClock { std::uint64_t (*now)(); std::uint64_t frequency; };
++inline PcPerfClock& pc_perf_clock(){static PcPerfClock c{pc_perf_default_now,pc_perf_default_freq()};return c;}
++inline std::uint64_t pc_perf_now(){return pc_perf_clock().now();}
++inline std::uint64_t pc_perf_freq(){return pc_perf_clock().frequency;}
+ struct PcPerfScope {
+     PcPerfZone* z;std::uint64_t t0;
+     explicit PcPerfScope(PcPerfZone& zone):z(pc_perf_enabled()?&zone:nullptr),t0(z?pc_perf_now():0u){}

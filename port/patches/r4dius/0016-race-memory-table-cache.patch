@@ -1,0 +1,315 @@
+diff --git a/src/platform/pc_scene_renderer.cpp b/src/platform/pc_scene_renderer.cpp
+--- a/src/platform/pc_scene_renderer.cpp
++++ b/src/platform/pc_scene_renderer.cpp
+@@ -383,7 +383,7 @@ namespace {
+ constexpr std::uint32_t ShadowCar=0x7f000000u;   // the shared car work inside the shadow memory
+ }
+ template<class F> bool PcSceneRenderer::with_shadow(Bytes car,F&& body){
+-    PcRaceMemory m;
++    static PcRaceMemoryScope::Site m_site;PcRaceMemoryScope m_scope(m_site);PcRaceMemory& m=*m_scope;
+     m.map(ShadowCar,car.data(),car.size());
+     m.map(0x899b98u,environment_.lights_899b98.data(),environment_.lights_899b98.size());
+     for(auto& [at,bytes]:shadow_.blocks)m.map(at,bytes.data(),bytes.size());
+diff --git a/src/platform/race_area.cpp b/src/platform/race_area.cpp
+--- a/src/platform/race_area.cpp
++++ b/src/platform/race_area.cpp
+@@ -52,14 +52,35 @@ std::vector<PcRaceMemory::Piece> pieces_reference(const std::vector<PcRaceMemory
+     return out;
+ }
+ }
++bool PcRaceMemory::replay_other(std::size_t i) const {
++    for(std::size_t k=0;k<cache_.size();++k){
++        const auto& ref=cache_[k].regions;
++        if(k==replay_||i>=ref.size()||!same_region(ref[i],regions_[i]))continue;
++        std::size_t j=0;while(j<i&&same_region(ref[j],regions_[j]))++j;
++        if(j==i){replay_=k;return true;}
++    }
++    return false;
++}
+ void PcRaceMemory::build() const {
+     OR2_PERF_ZONE("race memory build");
++    // Remapped exactly the list of the current table (checked by map()).
++    hot_hi_=0;
++    if(verified_==regions_.size()&&regions_.size()==cache_[replay_].regions.size()){
++        OR2_PERF_ZONE("race memory build replayed");
++        table_=replay_;dirty_=false;last_=0;last2_=0;built_=regions_.size();overlay_lo_=~0ull;overlay_hi_=0;return;}
+     // Same list as an earlier build: its table (pieces index the same regions).
+-    for(auto& c:cache_)if(!c.regions.empty()&&same_regions(c.regions,regions_)){
++    std::uint64_t hash=1469598103934665603ull;
++    for(const auto& r:regions_){
++        for(const std::uint64_t v:{std::uint64_t(r.base),std::uint64_t(reinterpret_cast<std::uintptr_t>(r.data)),std::uint64_t(r.size),std::uint64_t(r.writable)})
++            hash=(hash^v)*1099511628211ull;
++    }
++    for(auto& c:cache_)if(c.hash==hash&&!c.regions.empty()&&same_regions(c.regions,regions_)){
++        OR2_PERF_ZONE("race memory build hashed");
+         table_=std::size_t(&c-cache_.data());dirty_=false;last_=0;last2_=0;built_=regions_.size();
+-        overlay_lo_=~0ull;overlay_hi_=0;return;}
++        overlay_lo_=~0ull;overlay_hi_=0;verified_=regions_.size();replay_=table_;return;}
+     // Sweep over the region edges with the set of covering regions: the
+     // newest (highest index) owns the interval up to the next edge.
++    OR2_PERF_ZONE("race memory build swept");
+     struct Edge { std::uint64_t at; std::size_t region; bool open; };
+     std::vector<Edge> ev;ev.reserve(regions_.size()*2u);
+     for(std::size_t i=0;i<regions_.size();++i)if(regions_[i].size){
+@@ -82,7 +103,8 @@ void PcRaceMemory::build() const {
+         if(!same)throw std::logic_error("PcRaceMemory: sweep table differs from the reference");}
+     dirty_=false;last_=0;last2_=0;built_=regions_.size();overlay_lo_=~0ull;overlay_hi_=0;
+     auto& c=cache_[cache_next_];cache_next_=(cache_next_+1u)%cache_.size();
+-    c.regions=regions_;c.pieces.swap(pieces_);table_=std::size_t(&c-cache_.data());
++    c.regions=regions_;c.pieces.swap(pieces_);c.hash=hash;table_=std::size_t(&c-cache_.data());
++    verified_=regions_.size();replay_=table_;   // the regions are now exactly its list
+ }
+ const PcRaceMemory::Region* PcRaceMemory::find(std::uint32_t a,std::size_t n) const {
+     // Later mappings take precedence (temporary locals, overrides).
+@@ -104,14 +126,14 @@ const PcRaceMemory::Region* PcRaceMemory::find(std::uint32_t a,std::size_t n) co
+         return lo>=rlo&&hi<=rhi?&r:nullptr;
+     }
+     const auto& pieces_=cache_[table_].pieces;
+-    if(last_<pieces_.size()){const auto& p=pieces_[last_];if(lo>=p.lo&&hi<=p.hi)return &regions_[p.region];}
+-    if(last2_<pieces_.size()){const auto& p=pieces_[last2_];if(lo>=p.lo&&hi<=p.hi){std::swap(last_,last2_);return &regions_[p.region];}}
++    if(last_<pieces_.size()){const auto& p=pieces_[last_];if(lo>=p.lo&&hi<=p.hi)return hit(p);}
++    if(last2_<pieces_.size()){const auto& p=pieces_[last2_];if(lo>=p.lo&&hi<=p.hi){std::swap(last_,last2_);return hit(p);}}
+     std::size_t l=0,h=pieces_.size();
+     while(l<h){const auto m=(l+h)/2;if(pieces_[m].hi<=lo)l=m+1;else h=m;}
+-    if(l<pieces_.size()&&lo>=pieces_[l].lo&&hi<=pieces_[l].hi){last2_=last_;last_=l;return &regions_[pieces_[l].region];}
++    if(l<pieces_.size()&&lo>=pieces_[l].lo&&hi<=pieces_[l].hi){last2_=last_;last_=l;return hit(pieces_[l]);}
+     return nullptr;
+ }
+-std::uint8_t* PcRaceMemory::at(std::uint32_t a,std::size_t n,bool write) const {
++std::uint8_t* PcRaceMemory::at_lookup(std::uint32_t a,std::size_t n,bool write) const {
+     const auto* r=find(a,n);if(!r)throw PcRaceUnmapped(a,n);
+     if(write&&!r->writable)throw std::logic_error(unmapped_text(a,n)+" (read-only)");
+     return r->data+(a-r->base);
+diff --git a/src/platform/race_area.hpp b/src/platform/race_area.hpp
+--- a/src/platform/race_area.hpp
++++ b/src/platform/race_area.hpp
+@@ -22,6 +22,7 @@
+ #include <array>
+ #include <cstdint>
+ #include <functional>
++#include <memory>
+ #include <algorithm>
+ #include <stdexcept>
+ #include <string>
+@@ -37,14 +38,18 @@ public:
+     struct Region { std::uint32_t base; std::uint8_t* data; std::size_t size; bool writable; };
+     void map(std::uint32_t base,std::uint8_t* data,std::size_t size){regions_.push_back({base,data,size,true});added();}
+     void map_const(std::uint32_t base,const std::uint8_t* data,std::size_t size){regions_.push_back({base,const_cast<std::uint8_t*>(data),size,false});added();}
+-    void clear(){regions_.clear();dirty_=true;}
++    void clear(){regions_.clear();dirty_=true;verified_=0;replay_=table_;}
+     std::size_t mark() const {return regions_.size();}
+     void release(std::size_t mark){   // drops mappings made after mark
+         if(mark>=regions_.size())return;
+-        regions_.resize(mark);if(mark<built_)dirty_=true;
++        regions_.resize(mark);verified_=std::min(verified_,mark);if(mark<built_)dirty_=true;
+     }
+     bool mapped(std::uint32_t a,std::size_t n) const {return find(a,n)!=nullptr;}
+-    std::uint8_t* at(std::uint32_t a,std::size_t n,bool write=false) const;
++    std::uint8_t* at(std::uint32_t a,std::size_t n,bool write=false) const {
++        // The piece of the last table lookup while no rebuild or overlay is pending.
++        if(n&&!dirty_&&regions_.size()==built_&&a>=hot_lo_&&std::uint64_t(a)+n<=hot_hi_&&(!write||hot_writable_))return hot_data_+(a-hot_base_);
++        return at_lookup(a,n,write);
++    }
+     std::uint8_t u8(std::uint32_t a) const {return *at(a,1);}
+     std::int8_t i8(std::uint32_t a) const {return std::int8_t(u8(a));}
+     std::uint16_t u16(std::uint32_t a) const;
+@@ -61,6 +66,7 @@ public:
+     const std::vector<Region>& regions() const {return regions_;}
+ private:
+     const Region* find(std::uint32_t a,std::size_t n) const;
++    std::uint8_t* at_lookup(std::uint32_t a,std::size_t n,bool write) const;
+     std::vector<Region> regions_;
+ public:
+     // Lookup table: the address space cut at every region edge, each piece
+@@ -70,6 +76,15 @@ public:
+     // boundary is refused instead of reading the older region).
+     struct Piece { std::uint64_t lo,hi; std::size_t region; };
+ private:
++    // The piece (and its region) of the last table lookup, for at().
++    const Region* hit(const Piece& p) const {
++        const auto& r=regions_[p.region];
++        hot_lo_=p.lo;hot_hi_=p.hi;hot_base_=r.base;hot_data_=r.data;hot_writable_=r.writable;return &r;
++    }
++    mutable std::uint64_t hot_lo_{},hot_hi_{};   // hot_hi_ 0: none
++    mutable std::uint32_t hot_base_{};
++    mutable std::uint8_t* hot_data_{};
++    mutable bool hot_writable_{};
+     mutable std::vector<Piece> scratch_;   // build() works here, then swaps into its cache entry
+     mutable std::size_t table_{};          // cache_ entry holding the current table
+     mutable bool dirty_{true};
+@@ -83,19 +98,33 @@ private:
+     // outside it skips their scan; kept as a superset after release()).
+     mutable std::uint64_t overlay_lo_{~0ull},overlay_hi_{};
+     mutable std::size_t last2_{};          // the piece hit before last_
++    // The first verified_ regions equal the start of the list of cache entry
++    // replay_ (after clear() the current table's, another one on a
++    // difference; after a build all of its own): when they are the whole
++    // list, build() takes that table.
++    mutable std::size_t verified_{};
++    mutable std::size_t replay_{};
++    static bool same_region(const Region& a,const Region& b){return a.base==b.base&&a.data==b.data&&a.size==b.size&&a.writable==b.writable;}
++    bool replay_other(std::size_t i) const;
+     void added(){
+-        if(dirty_)return;
++        if(dirty_){
++            const std::size_t i=regions_.size()-1;
++            if(verified_==i){const auto& ref=cache_[replay_].regions;
++                if((i<ref.size()&&same_region(ref[i],regions_.back()))||replay_other(i))verified_=i+1;}
++            return;}
+         const auto& r=regions_.back();
+         if(r.size){overlay_lo_=std::min<std::uint64_t>(overlay_lo_,r.base);overlay_hi_=std::max<std::uint64_t>(overlay_hi_,std::uint64_t(r.base)+r.size);}
+         if(regions_.size()-built_>MaxOverlays)dirty_=true;
+     }
+     void build() const;
+-    // The last two built tables with the region lists they were built from:
++    // Recently built tables with the region lists they were built from:
+     // owners that clear and map the same list for every call (the traffic /
+     // course object runs, ~160 regions) reuse the table instead of rebuilding
+     // it (an O(regions^2) build per call cost ~0.2 ms each on the console).
+-    struct Built { std::vector<Region> regions; std::vector<Piece> pieces; };
+-    mutable std::array<Built,4> cache_{};
++    // The traffic runs map one list per car (18 per frame), so the cache
++    // holds 32 lists, found by a hash of the list before comparing it.
++    struct Built { std::vector<Region> regions; std::vector<Piece> pieces; std::uint64_t hash{}; };
++    mutable std::array<Built,32> cache_{};
+     mutable std::size_t cache_next_{};
+ };
+ // One call of a PC function outside the ported module (or a render leaf).
+@@ -125,6 +154,26 @@ struct PcRaceContext {
+ // 635F2C..636BC4 (EXE initial image: 635F2C lookup cache, 636048 matrices,
+ // 636078.. event instance arrays, 6366B8 ending table, 63685C stage table,
+ // 6368C4 debug ending, 6369C0 event records, 636BB8 counter, 636BBC/636BC0).
++// A PcRaceMemory kept by one call site across its calls (cleared on entry):
++// owners that map the same region list on every call reuse its built table
++// instead of sweeping a new memory each time. A nested use of a site that is
++// still busy gets a memory of its own.
++class PcRaceMemoryScope {
++public:
++    struct Site { PcRaceMemory memory; bool busy{}; };
++    explicit PcRaceMemoryScope(Site& site):site_(site.busy?nullptr:&site){
++        if(site_){site_->busy=true;site_->memory.clear();memory_=&site_->memory;}
++        else{own_=std::make_unique<PcRaceMemory>();memory_=own_.get();}
++    }
++    ~PcRaceMemoryScope(){if(site_)site_->busy=false;}
++    PcRaceMemoryScope(const PcRaceMemoryScope&)=delete;
++    PcRaceMemoryScope& operator=(const PcRaceMemoryScope&)=delete;
++    PcRaceMemory& operator*() const {return *memory_;}
++private:
++    Site* site_;
++    std::unique_ptr<PcRaceMemory> own_;
++    PcRaceMemory* memory_{};
++};
+ struct PcRaceAreaState {
+     static constexpr std::uint32_t BlockBase=0x7d2d80u,BlockEnd=0x7d34c8u;
+     static constexpr std::uint32_t DataBase=0x635f2cu,DataEnd=0x636bc4u;
+diff --git a/src/platform/race_ghosts_runtime.cpp b/src/platform/race_ghosts_runtime.cpp
+--- a/src/platform/race_ghosts_runtime.cpp
++++ b/src/platform/race_ghosts_runtime.cpp
+@@ -71,7 +71,7 @@ template<class F> bool run_ghost(NativeRuntimeContext& c,F&& body,driving::PcMat
+     auto& g=native_race_ghosts(c);
+     if(g.fault)return false;
+     if(g.save_directory.empty())g.save_directory=c.event_function36.frontend_save_directory;
+-    PcRaceMemory m;g.map(m);ghost_map_car_tables(m);   // 4866C0 model records 650500 (46F350, 480220)
++    static PcRaceMemoryScope::Site m_site;PcRaceMemoryScope m_scope(m_site);PcRaceMemory& m=*m_scope;g.map(m);ghost_map_car_tables(m);   // 4866C0 model records 650500 (46F350, 480220)
+     {auto& works=c.race.manager.car_works_7815a0;m.map(NativeGhostRuntime::CarBase,works.data(),4u*0x10f0u);}   // events 9..12
+     std::uint32_t variant=c.game_mode.game_variant,download=0x54u;   // 672DF0: .data 0x54 unless a network download set it
+     m.map(0x780258u,reinterpret_cast<std::uint8_t*>(&variant),4);m.map(0x672df0u,reinterpret_cast<std::uint8_t*>(&download),4);
+@@ -236,7 +236,7 @@ bool native_ghost_load_4686c0(NativeRuntimeContext& c){
+     return run_ghost(c,[](PcRaceContext& ctx){ghost_load_4686c0(ctx);});
+ }
+ std::int8_t native_ghost_car_465f40(NativeRuntimeContext& c,std::uint32_t i){
+-    auto& g=native_race_ghosts(c);PcRaceMemory m;g.map(m);
++    auto& g=native_race_ghosts(c);static PcRaceMemoryScope::Site m_site;PcRaceMemoryScope m_scope(m_site);PcRaceMemory& m=*m_scope;g.map(m);
+     return ghost_car_465f40(m,i);
+ }
+ bool native_ghost_open_440880(NativeRuntimeContext& c){
+@@ -280,7 +280,7 @@ bool native_records_open_440870(NativeRuntimeContext& c){
+         ++g.cars_opened;});
+ }
+ void native_ghost_queue_reset_4acfb0(NativeRuntimeContext& c){
+-    auto& g=native_race_ghosts(c);PcRaceMemory m;g.map(m);ghost_car_queue_reset_4acfb0(m);
++    auto& g=native_race_ghosts(c);static PcRaceMemoryScope::Site m_site;PcRaceMemoryScope m_scope(m_site);PcRaceMemory& m=*m_scope;g.map(m);ghost_car_queue_reset_4acfb0(m);
+ }
+ bool native_ghost_car_invoke(NativeRuntimeContext& c,std::uint32_t callback,driving::PcMatrixStack& matrices){
+     if(callback!=0x4ad000u&&callback!=0x4ace40u&&callback!=0x470560u&&callback!=0x4ad1f0u&&callback!=0x4ad080u)return false;
+@@ -366,7 +366,7 @@ bool native_ghost_car_display(NativeRuntimeContext& c,PcSceneRenderer& r,std::ui
+     const auto depth=matrices.depth;
+     g.draw_list.clear();
+     try{
+-        PcRaceMemory m;g.map(m);ghost_map_car_tables(m);
++        static PcRaceMemoryScope::Site m_site;PcRaceMemoryScope m_scope(m_site);PcRaceMemory& m=*m_scope;g.map(m);ghost_map_car_tables(m);
+         auto& works=c.race.manager.car_works_7815a0;m.map(NativeGhostRuntime::CarBase,works.data(),23u*0x10f0u);
+         std::uint32_t variant=c.game_mode.game_variant,mode=c.mode_state.current,player_ptr=0x7804b0u,net=c.start_mode.manager_state_7f94c0;
+         m.map(0x780258u,reinterpret_cast<std::uint8_t*>(&variant),4);m.map(0x78026cu,reinterpret_cast<std::uint8_t*>(&mode),4);
+diff --git a/src/platform/race_manager_runtime.cpp b/src/platform/race_manager_runtime.cpp
+--- a/src/platform/race_manager_runtime.cpp
++++ b/src/platform/race_manager_runtime.cpp
+@@ -281,7 +281,7 @@ struct Binding final : RaceManagerServices {
+     void pc_453080(std::uint32_t v)override{routed(0x453080u);m.input_lock_7d6764=v;}
+     std::uint32_t pc_4ef710()override{routed(0x4ef710u);return (c.start_mode.course_preset==2u||c.start_mode.course_preset==3u)?14u:4u;}
+     void pc_465f20()override{   // 465F20: [7F8EF0] = 0 (the loaded ghost of the Time Attack record is dropped)
+-        routed(0x465f20u);PcRaceMemory gm;native_race_ghosts(c).map(gm);gm.put8(0x7f8ef0u,0);}
++        routed(0x465f20u);static PcRaceMemoryScope::Site gm_site;PcRaceMemoryScope gm_scope(gm_site);PcRaceMemory& gm=*gm_scope;native_race_ghosts(c).map(gm);gm.put8(0x7f8ef0u,0);}
+     // 44DC50: 44C8D0(key) ? [[rec+14]] : [[7D2DF4]].
+     std::int32_t pc_44dc50(std::uint32_t key)override{
+         routed(0x44dc50u);
+diff --git a/src/platform/race_player_car.cpp b/src/platform/race_player_car.cpp
+--- a/src/platform/race_player_car.cpp
++++ b/src/platform/race_player_car.cpp
+@@ -525,7 +525,7 @@ bool race_player_car_pas_475720(NativeRuntimeContext& c,driving::PcMatrixStack&
+         Bytes(s.parameters.data(),s.parameters.size()),driving::embedded_wheels(Bytes(s.body_82e7f0.data(),s.body_82e7f0.size())),
+         c.start_mode.scene_owner_course_world.tables()};
+     bind_ends(f);bind_stages(f);
+-    PcRaceMemory m;race_robots_map_tables(m);
++    static PcRaceMemoryScope::Site m_site;PcRaceMemoryScope m_scope(m_site);PcRaceMemory& m=*m_scope;race_robots_map_tables(m);
+     constexpr std::uint32_t Car=0x7804b0u;
+     std::uint32_t car_799d18=Car;const std::uint8_t scene=c.race.camera_override.scene_82e7d4;
+     m.map(0x799d18u,reinterpret_cast<std::uint8_t*>(&car_799d18),4);m.map(Car,s.car_799d18.data(),s.car_799d18.size());
+diff --git a/src/platform/race_robots_runtime.cpp b/src/platform/race_robots_runtime.cpp
+--- a/src/platform/race_robots_runtime.cpp
++++ b/src/platform/race_robots_runtime.cpp
+@@ -188,7 +188,7 @@ bool run(NativeRuntimeContext& c,std::uint32_t work,driving::PcMatrixStack& matr
+             if(!bank){++r.missing[0x448810u];throw RobotMissing(0x448810u);}
+             ++r.routed[k.pc];
+             render_reset_states_408880(fl,rr.frame().layer_7d25f0);
+-            PcRaceMemory save;auto& particles=c.race_effects.particles;
++            static PcRaceMemoryScope::Site save_site;PcRaceMemoryScope save_scope(save_site);PcRaceMemory& save=*save_scope;auto& particles=c.race_effects.particles;
+             save.map(PcParticleState::BssBase,particles.bss.data(),particles.bss.size());
+             PcRobFlagDraw draw{r.memory,save,rr.device(),rob_flag_texture_401b80(*bank),
+                 [&fl](std::uint32_t a,std::uint32_t v){fl.g.w(a)=v;}};
+@@ -218,7 +218,7 @@ bool run(NativeRuntimeContext& c,std::uint32_t work,driving::PcMatrixStack& matr
+         case 0x455c10u:++r.routed[k.pc];return std::uint32_t(std::int32_t(std::int8_t(c.race.car_world.commrace_7de418[0x7df10bu-0x7de418u]))+1);
+         case 0x45b380u:++r.routed[k.pc];return race_robot_model_flag_45b380(k.args[0]);
+         case 0x45bf30u:{++r.routed[k.pc];   // the NAVI stage score mean (7F2560 block)
+-            PcRaceMemory nm;auto& hud=native_race_hud(c);nm.map(0x7f2560u,hud.navi.g7f1900.data()+(0x7f2560u-0x7f1900u),0x180u);
++            static PcRaceMemoryScope::Site nm_site;PcRaceMemoryScope nm_scope(nm_site);PcRaceMemory& nm=*nm_scope;auto& hud=native_race_hud(c);nm.map(0x7f2560u,hud.navi.g7f1900.data()+(0x7f2560u-0x7f1900u),0x180u);
+             return navi_score_mean_45bf30(nm,k.args[0]);}
+         case 0x45c440u:++r.routed[k.pc];return c.race.car_world.heart_mode_7f2428;              // mov eax,[7F2428]
+         case 0x46c520u:++r.routed[k.pc];if(c.start_mode.manager_state_7f94c0){++r.missing[k.pc];throw RobotMissing(k.pc);}return 0u;   // [7F94D4] (no LAN session: 0)
+@@ -537,7 +537,7 @@ void native_rob_motion_tables_init(NativeRuntimeContext& c){
+ bool native_rob_motion_group_request_4f2020(NativeRuntimeContext& c,std::uint32_t group,std::uint32_t mode){
+     auto& t=c.race.robots.motion_tables;
+     if(!t.ready){t.error="4F2020 before the RobMotion tables";return false;}
+-    PcRaceMemory m;
++    static PcRaceMemoryScope::Site m_site;PcRaceMemoryScope m_scope(m_site);PcRaceMemory& m=*m_scope;
+     t.state.map(m);for(auto& h:t.heaps)m.map(h.base,h.bytes.data(),h.bytes.size());
+     const std::uint32_t slot=0x84d978u+group*16u;
+     if(group>=0x3fu)throw std::out_of_range("4F2020: group outside the 63 slots");
+@@ -575,7 +575,7 @@ bool native_rob_motion_group_release_4f21c0(NativeRuntimeContext& c,std::uint32_
+     auto& t=c.race.robots.motion_tables;
+     if(!t.ready){t.error="4F21C0 before the RobMotion tables";return false;}
+     if(group>=0x3fu)throw std::out_of_range("4F21C0: group outside the 63 slots");
+-    PcRaceMemory m;
++    static PcRaceMemoryScope::Site m_site;PcRaceMemoryScope m_scope(m_site);PcRaceMemory& m=*m_scope;
+     t.state.map(m);
+     const std::uint32_t slot=0x84d978u+group*16u;
+     if(m.u32(slot)){m.put32(slot,0);m.put32(0x84dd68u+group*4u,0);}
+@@ -586,7 +586,7 @@ bool native_rob_motion_group_release_4f21c0(NativeRuntimeContext& c,std::uint32_
+ void native_rob_chr_load_488b80(NativeRuntimeContext& c){
+     auto& r=c.race.robots;
+     ++r.chr_loads;r.chr_error.clear();r.chr_fault=0u;
+-    PcRaceMemory m;
++    static PcRaceMemoryScope::Site m_site;PcRaceMemoryScope m_scope(m_site);PcRaceMemory& m=*m_scope;
+     r.state.map(m);race_robots_map_tables(m);rob_disp_map_rdata(m);
+     for(auto& h:r.chr_heaps)m.map(h.base,h.bytes.data(),h.bytes.size());
+     std::uint32_t files_loaded=0;

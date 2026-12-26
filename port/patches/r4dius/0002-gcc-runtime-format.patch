@@ -1,0 +1,29 @@
+diff --git a/src/recomp/x86rt.hpp b/src/recomp/x86rt.hpp
+index 067b552..6ee6cba 100644
+--- a/src/recomp/x86rt.hpp
++++ b/src/recomp/x86rt.hpp
+@@ -200,10 +200,20 @@ inline u32 sse_min(u32 a,u32 b){return fb(a)<fb(b)?a:b;}
+ inline u32 sse_max(u32 a,u32 b){return fb(a)>fb(b)?a:b;}
+ inline void sse_comi(Fl& f,u32 a,u32 b);
+ inline u32 sse_cvtsi2ss(i32 v){return bf(float(v));}
+-inline u32 sse_cvttss2si(u32 a){const float v=fb(a);
+-    if(!(v>=-2147483648.0f&&v<2147483648.0f))return 0x80000000u;return u32(i32(v));}
+-inline u32 sse_cvtss2si(u32 a){const float v=std::nearbyint(fb(a));
+-    if(!(v>=-2147483648.0f&&v<2147483648.0f))return 0x80000000u;return u32(i32(v));}
++inline u32 sse_cvttss2si(u32 a){
++    const float v=fb(a);
++    if(!(v>=-2147483648.0f&&v<2147483648.0f)) {
++        return 0x80000000u;
++    }
++    return u32(i32(v));
++}
++inline u32 sse_cvtss2si(u32 a){
++    const float v=std::nearbyint(fb(a));
++    if(!(v>=-2147483648.0f&&v<2147483648.0f)) {
++        return 0x80000000u;
++    }
++    return u32(i32(v));
++}
+ inline void sse_comi(Fl& f,u32 a,u32 b){
+     f.of=f.sf=false;const float x=fb(a),y=fb(b);
+     if(std::isnan(x)||std::isnan(y)){f.zf=f.pf=f.cf=true;return;}
