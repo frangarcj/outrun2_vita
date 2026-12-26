@@ -1,0 +1,5 @@
+.DS_Store
+/dist/
+*.vpk
+*.iso
+*.zip

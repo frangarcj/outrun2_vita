@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OR2 Vita data builder</title>
+<meta name="description" content="Builds the data folder for the unofficial PS Vita port of OutRun 2006 from your own Steam copy, entirely in your browser.">
+<link rel="icon" type="image/png" href="icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <div class="titlebar"><h1 data-i18n="title"></h1><button id="langBtn" class="ghost" type="button" aria-label="Language / Idioma"></button></div>
+    <p class="lead" data-i18n="lead"></p>
+    <p class="privacy" data-i18n="privacy"></p>
+  </header>
+
+  <section id="needs" class="card muted">
+    <h2 data-i18n="needTitle"></h2>
+    <ul><li data-i18n="need1"></li><li data-i18n="need2"></li><li data-i18n="need3"></li><li data-i18n="need4"></li></ul>
+  </section>
+
+  <section id="pick" class="card">
+    <h2 data-i18n="step1"></h2>
+    <div id="drop" class="drop">
+      <div class="row">
+        <button id="folderBtn" type="button" class="primary" data-i18n="pickFolder"></button>
+      </div>
+      <p class="hint" data-i18n="dropHint"></p>
+    </div>
+    <input id="folderInput" type="file" webkitdirectory hidden>
+    <p id="gameStatus" class="status" role="status" aria-live="polite"></p>
+  </section>
+
+  <section id="build" class="card" hidden>
+    <h2 data-i18n="step2"></h2>
+    <div class="row"><button id="startBtn" type="button" class="primary big" data-i18n="start"></button><p id="startHelp" class="hint"></p></div>
+  </section>
+
+  <section id="progress" class="card" hidden>
+    <h2 data-i18n="building"></h2>
+    <div class="barwrap"><div id="bar" class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><span id="barFill"></span></div></div>
+    <div class="stats"><span id="detailText"></span><span id="speedText"></span></div>
+    <p id="stallNote" class="warn" role="status" hidden></p>
+    <div class="row"><button id="cancelBtn" type="button" data-i18n="cancel"></button></div>
+  </section>
+
+  <section id="done" class="card ok" hidden>
+    <h2 data-i18n="doneTitle"></h2>
+    <p id="doneSummary"></p>
+    <ol class="instructions"><li data-i18n="inst1"></li><li data-i18n="inst2"></li><li data-i18n="inst3"></li><li data-i18n="inst4"></li></ol>
+    <div class="row">
+      <a id="releasesLink" class="button primary" href="https://github.com/frangarcj/outrun2_vita/releases" target="_blank" rel="noopener" data-i18n="releases"></a>
+      <button id="againBtn" type="button" data-i18n="again"></button>
+    </div>
+  </section>
+
+  <section id="error" class="card bad" hidden role="alert"><h2 data-i18n="errTitle"></h2><p id="errText"></p></section>
+
+  <footer><p data-i18n="footer"></p></footer>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
